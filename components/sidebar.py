@@ -36,7 +36,7 @@ def get_supported_file_extensions() -> List[str]:
     """
     Returns list of supported file format extensions for dataset ingestion.
     """
-    return ["csv", "xlsx", "xls", "json", "feather", "sqlite", "db", "sqlite3"]
+    return ["csv", "xlsx", "xls", "json", "parquet", "feather", "sqlite", "db", "sqlite3"]
 
 
 def get_dataset_metadata(
