@@ -54,6 +54,7 @@ from components.auth_ui import (
     render_auth_gate,
     render_user_profile_badge,
 )
+from components.export_panel import render_export_panel
 
 __all__ = [
     "extract_summary_metrics",
@@ -92,6 +93,7 @@ __all__ = [
     "render_chat_interface",
     "render_auth_gate",
     "render_user_profile_badge",
+    "render_export_panel",
 ]
 
 
