@@ -11,15 +11,17 @@ import re
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 UPLOAD_DIR = PROJECT_ROOT / "data" / "uploaded"
+PROCESSED_DIR = PROJECT_ROOT / "data" / "processed"
 SAMPLE_DIR = PROJECT_ROOT / "data" / "sample"
 USERS_DIR = PROJECT_ROOT / "data" / "users"
 
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
 SAMPLE_DIR.mkdir(parents=True, exist_ok=True)
 USERS_DIR.mkdir(parents=True, exist_ok=True)
 
 SUPPORTED_EXTENSIONS = {
-    ".csv", ".xlsx", ".xls", ".json", ".feather", ".db", ".sqlite", ".sqlite3"
+    ".csv", ".xlsx", ".xls", ".json", ".parquet", ".feather", ".db", ".sqlite", ".sqlite3"
 }
 
 
@@ -74,6 +76,36 @@ def resolve_user_upload_dir(username: Optional[str] = None) -> Path:
         return user_dir
 
     return UPLOAD_DIR
+
+
+def resolve_user_processed_dir(username: Optional[str] = None) -> Path:
+    """
+    Determines and initializes the sandboxed directory for processed/exported datasets.
+    If username is not provided, attempts to retrieve current logged-in user from session state.
+    Falls back to legacy global PROCESSED_DIR when no user is authenticated.
+
+    Args:
+        username: Optional username string.
+
+    Returns:
+        Path to the target user processed directory.
+    """
+    target_user = username
+    if target_user is None:
+        try:
+            from utils.auth import get_current_user
+            target_user = get_current_user()
+        except ImportError:
+            target_user = None
+
+    if target_user:
+        safe_user = Path(target_user).name.strip()
+        user_dir = USERS_DIR / safe_user / "processed"
+        user_dir.mkdir(parents=True, exist_ok=True)
+        return user_dir
+
+    PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
+    return PROCESSED_DIR
 
 
 def save_history(file, username: Optional[str] = None) -> Optional[Path]:
@@ -167,10 +199,35 @@ def get_user_uploads(username: Optional[str] = None) -> List[str]:
     return sorted(uploads)
 
 
+def get_user_processed(username: Optional[str] = None) -> List[str]:
+    """
+    Lists files cleaned/processed privately by the specified or active user.
+
+    Args:
+        username: Optional username.
+
+    Returns:
+        Sorted list of user processed filenames.
+    """
+    target_dir = resolve_user_processed_dir(username)
+    if not target_dir.exists():
+        return []
+
+    processed = [
+        f.name
+        for f in target_dir.iterdir()
+        if f.is_file()
+        and not f.name.startswith(".")
+        and f.name != ".gitkeep"
+        and f.suffix.lower() in SUPPORTED_EXTENSIONS
+    ]
+    return sorted(processed)
+
+
 def get_history(username: Optional[str] = None) -> List[str]:
     """
     Returns available datasets accessible to the specified user:
-    Strictly combines the user's private uploads and public samples.
+    Strictly combines the user's private uploads, private processed datasets, and public samples.
     Cross-user data leakage is strictly prohibited.
 
     Args:
@@ -179,12 +236,24 @@ def get_history(username: Optional[str] = None) -> List[str]:
     Returns:
         Sorted unique list of dataset filenames.
     """
-    target_dir = resolve_user_upload_dir(username)
     accessible = set()
 
     # Add user private uploads
-    if target_dir.exists():
-        for f in target_dir.iterdir():
+    upload_dir = resolve_user_upload_dir(username)
+    if upload_dir.exists():
+        for f in upload_dir.iterdir():
+            if (
+                f.is_file()
+                and not f.name.startswith(".")
+                and f.name != ".gitkeep"
+                and f.suffix.lower() in SUPPORTED_EXTENSIONS
+            ):
+                accessible.add(f.name)
+
+    # Add user private processed datasets
+    processed_dir = resolve_user_processed_dir(username)
+    if processed_dir.exists():
+        for f in processed_dir.iterdir():
             if (
                 f.is_file()
                 and not f.name.startswith(".")
@@ -203,7 +272,7 @@ def get_history(username: Optional[str] = None) -> List[str]:
 def get_file_path(filename: str, username: Optional[str] = None) -> Path:
     """
     Resolves the absolute path for a dataset filename accessible to the user.
-    Validates ownership by checking the user's sandboxed directory first,
+    Validates ownership by checking the user's sandboxed uploads and processed directories first,
     then the shared public sample directory.
 
     Args:
@@ -214,22 +283,28 @@ def get_file_path(filename: str, username: Optional[str] = None) -> Path:
         Path to the resolved file.
 
     Raises:
-        FileNotFoundError: If file is not found in user uploads or sample datasets.
+        FileNotFoundError: If file is not found in user storage or sample datasets.
         ValueError: If filename contains unsafe patterns.
     """
     safe_name = sanitize_filename(filename)
-    user_dir = resolve_user_upload_dir(username)
+    user_upload_dir = resolve_user_upload_dir(username)
+    user_processed_dir = resolve_user_processed_dir(username)
 
-    # Check user sandbox first
-    candidate_user = user_dir / safe_name
-    if candidate_user.exists() and candidate_user.is_file():
-        return candidate_user
+    # 1. Check user sandbox uploads first
+    candidate_upload = user_upload_dir / safe_name
+    if candidate_upload.exists() and candidate_upload.is_file():
+        return candidate_upload
 
-    # Check shared sample directory second
+    # 2. Check user sandbox processed second
+    candidate_processed = user_processed_dir / safe_name
+    if candidate_processed.exists() and candidate_processed.is_file():
+        return candidate_processed
+
+    # 3. Check shared sample directory third
     candidate_sample = SAMPLE_DIR / safe_name
     if candidate_sample.exists() and candidate_sample.is_file():
         return candidate_sample
 
     raise FileNotFoundError(
-        f"Dataset '{filename}' not found in user storage ({user_dir}) or sample directory."
+        f"Dataset '{filename}' not found in user storage ({user_upload_dir}, {user_processed_dir}) or sample directory."
     )
