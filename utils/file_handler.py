@@ -23,6 +23,9 @@ def dataset_format(file,filename: str,table_name: str = None) -> pd.DataFrame:
     elif filename_lower.endswith(".feather"):
         return pd.read_feather(file)
 
+    elif filename_lower.endswith(".parquet"):
+        return pd.read_parquet(file)
+
     elif filename_lower.endswith((".db",".sqlite",".sqlite3")):
         if isinstance(file,(str,Path)):
             conn = sqlite3.connect(file)
