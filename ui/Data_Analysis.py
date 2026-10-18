@@ -51,6 +51,7 @@ from components.analysis_result import (
 from components.column_selector import classify_columns
 from components.data_preview import render_data_preview
 from components.dataset_summary import render_dataset_summary
+from components.export_panel import render_export_panel
 from utils.session_state import get_dataset, set_dataset
 
 # Optional Plotly support for heatmaps
@@ -490,3 +491,12 @@ def analysis_tab(df_or_file: Optional[Union[pd.DataFrame, Any]] = None) -> None:
 
     with tab_correlations:
         _render_correlations_tab(df)
+
+    # 5. Cleaned Dataset Export Section
+    st.markdown("---")
+    with st.expander("💾 Export & Save Cleaned Dataset", expanded=False):
+        render_export_panel(
+            df=df,
+            original_filename=filename,
+            key_prefix="eda_export",
+        )
