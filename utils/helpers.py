@@ -37,7 +37,7 @@ def get_column_types(df: pd.DataFrame) -> dict[str, list[str]]:
                 "all": []}
     return {
         "num_cols": df.select_dtypes(include="number").columns.tolist(),
-        "cat_cols":df.select_dtypes(include=["object","category"]).columns.tolist(),
+        "cat_cols": df.select_dtypes(include=["object", "string", "category"]).columns.tolist(),
         "datetime":df.select_dtypes(include=["datetime","datetimetz"]).columns.tolist(),
         "boolean":df.select_dtypes(include="bool").columns.tolist(),
         "all":df.columns.tolist(),
