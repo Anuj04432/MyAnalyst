@@ -238,16 +238,29 @@ with zero server disk leak and sandboxed multi-user storage.
    - 14 new automated unit tests in 'tests/test_export.py' (181 total tests passing, 0 warnings).
 
 ================================================================================
-ACTION PLAN FOR NEXT STEP: PHASE 6 (AUTONOMOUS AI DATA ANALYST TAB & AGENT PIPELINE)
+PART 6: PHASE 6 - AUTONOMOUS AI DATA ANALYST TAB & AGENT PIPELINE [IN PROGRESS]
 ================================================================================
-1. 'agent/orchestrator.py' & Tool Calling System:
-   - Wire LLM reasoning agent with access to analytical tools (summary, stats, correlations, charts).
-   - Provide safe code execution environment / pandas query execution.
-2. 'ui/Ask_your_data.py':
-   - Refactor Tab 3 to connect 'components/chat_interface.py' with active dataset session state.
-   - Stream reasoning traces, generated code blocks, tables, and Plotly charts.
-3. Wire Tab 3 into 'app.py'.
+1. 'agent/prompts.py' (Prompt Engineering & Schema Context Injection) [COMPLETED]:
+   - Standardized SYSTEM_PROMPT enforcing senior data analyst persona and variable contracts (df, result_df, fig).
+   - Structured delimiter protocol (<thought>, ```python ... ```, <summary>).
+   - Rich token-efficient dataset schema & statistics serializer (format_dataset_context).
+   - Comprehensive prompt assembler (build_analyst_prompt) supporting conversational history.
+   - Self-repair error diagnosis prompt builder (build_error_correction_prompt).
+   - Robust output parser (parse_agent_response).
+   - Exported in 'agent/__init__.py'.
+   - 11 automated unit tests in 'tests/test_prompts.py' passing (192 total tests passing across project).
+
 ================================================================================
+ACTION PLAN FOR NEXT STEP: STEP 6.2 ('agent/tools.py' - CODE EXECUTION SANDBOX)
+================================================================================
+1. 'agent/tools.py' (Safe Code Execution Sandbox):
+   - Sandboxed Python executor executing pandas/numpy/plotly queries against in-memory `df`.
+   - Variable capture: stdout, tabular result ('result_df' / 'result'), figures ('fig'), and stderr/exceptions.
+   - Security constraints: AST-based or forbidden keyword blocking (os, sys, subprocess, file I/O).
+   - Safe execution timeouts and execution summary contracts.
+2. 'tests/test_tools.py': Unit tests for valid execution, dataframe extraction, figure capture, syntax errors, and safety blocking.
+================================================================================
+
 
 
 

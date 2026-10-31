@@ -157,7 +157,7 @@ Agentic_Data_Analyst/
 ---
 
 ### Phase 6: Autonomous AI Analyst (`agent/` & `pages/3_Ask_Your_Data.py`)
-- [ ] **Step 6.1: `agent/prompts.py`**:
+- [x] **Step 6.1: `agent/prompts.py`**:
   - System prompt instructing the LLM to act as an expert data analyst.
   - Schema & context injection formatter.
 - [ ] **Step 6.2: `agent/tools.py`**:
