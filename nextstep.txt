@@ -250,15 +250,24 @@ PART 6: PHASE 6 - AUTONOMOUS AI DATA ANALYST TAB & AGENT PIPELINE [IN PROGRESS]
    - Exported in 'agent/__init__.py'.
    - 11 automated unit tests in 'tests/test_prompts.py' passing (192 total tests passing across project).
 
+2. 'agent/tools.py' (Safe Code Execution Sandbox) [COMPLETED TODAY]:
+   - Sandboxed Python executor running queries against in-memory `df` (shallow copy protection).
+   - Pre-execution AST safety verification blocking forbidden modules (os, sys, subprocess, etc.), dangerous calls (open, eval, exec), and dunder breakout attributes.
+   - Dynamic import interceptor with restricted builtins whitelist.
+   - Output variable capture: stdout, tabular results ('result_df'), Plotly charts ('fig'), scalar answers ('result'), and execution errors/tracebacks.
+   - Threaded timeout enforcement (configurable, default 15s).
+   - Exported in 'agent/__init__.py'.
+   - 19 automated unit tests in 'tests/test_tools.py' passing (211 total tests passing across project).
+
 ================================================================================
-ACTION PLAN FOR NEXT STEP: STEP 6.2 ('agent/tools.py' - CODE EXECUTION SANDBOX)
+ACTION PLAN FOR NEXT STEP: STEP 6.3 ('agent/orchestrator.py' - AGENT REASONING LOOP)
 ================================================================================
-1. 'agent/tools.py' (Safe Code Execution Sandbox):
-   - Sandboxed Python executor executing pandas/numpy/plotly queries against in-memory `df`.
-   - Variable capture: stdout, tabular result ('result_df' / 'result'), figures ('fig'), and stderr/exceptions.
-   - Security constraints: AST-based or forbidden keyword blocking (os, sys, subprocess, file I/O).
-   - Safe execution timeouts and execution summary contracts.
-2. 'tests/test_tools.py': Unit tests for valid execution, dataframe extraction, figure capture, syntax errors, and safety blocking.
+1. 'agent/orchestrator.py' (or 'agent/analyst.py' - Autonomous Orchestrator Engine):
+   - Multi-turn conversational loop integrating LLM provider (Gemini / Anthropic / OpenAI client).
+   - Execution pipeline: Prompt building -> LLM generation -> Response parsing -> Sandbox execution.
+   - Self-correction recovery loop: On execution failure, feeds error traceback into `build_error_correction_prompt()` with bounded retries (e.g., max 2 retries).
+   - Structured AgentTurn / AgentResponse contract returning thought, code, summary, result_df, fig, stdout, retry count, and success status.
+2. 'tests/test_orchestrator.py': Unit and mock tests for successful turns, self-repair retry loops, max retry exhaustion, and conversational context retention.
 ================================================================================
 
 
