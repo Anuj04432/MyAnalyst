@@ -11,6 +11,14 @@ from agent.prompts import (
     format_dataset_context,
     parse_agent_response,
 )
+from agent.tools import (
+    CodeExecutionSandbox,
+    ExecutionResult,
+    clean_code_snippet,
+    create_safe_environment,
+    execute_code,
+    validate_code_safety,
+)
 
 __all__ = [
     "SYSTEM_PROMPT",
@@ -19,4 +27,10 @@ __all__ = [
     "build_analyst_prompt",
     "build_error_correction_prompt",
     "parse_agent_response",
+    "CodeExecutionSandbox",
+    "ExecutionResult",
+    "clean_code_snippet",
+    "create_safe_environment",
+    "execute_code",
+    "validate_code_safety",
 ]
