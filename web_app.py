@@ -1,0 +1,1135 @@
+"""
+Standalone Clean Web UI Server for Agentic Data Analyst (MyAnalyst).
+
+Serves a custom, login-free ASGI web workbench powered by Starlette + Uvicorn
+while delegating 100% of data loading, profiling, cleaning, visualization, export,
+and sandboxed code execution to the existing untouched backend modules.
+"""
+
+from __future__ import annotations
+
+import ast
+import io
+import json
+import math
+import os
+from pathlib import Path
+import re
+from typing import Any, Dict, List, Optional
+import urllib.error
+import urllib.request
+import uuid
+
+from dotenv import load_dotenv
+import numpy as np
+import pandas as pd
+import plotly.express as px
+import plotly.offline as py_offline
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from starlette.routing import Mount, Route
+from starlette.staticfiles import StaticFiles
+import uvicorn
+
+# Untouched backend modules
+from agent.prompts import (
+    build_analyst_prompt,
+    build_error_correction_prompt,
+    format_dataset_context,
+    parse_agent_response,
+)
+from agent.tools import execute_code
+from analysis.correlations import (
+    calculate_correlation_matrix,
+    get_correlation_overview,
+    get_target_correlations,
+    get_top_correlations,
+)
+from analysis.duplicates import drop_duplicates_clean, get_duplicate_summary
+from analysis.missing_values import (
+    get_missing_summary,
+    get_missingness_overview,
+    impute_missing_values,
+)
+from analysis.outliers import cap_outliers, drop_outliers, get_outliers_summary
+from analysis.profiling import calculate_health_score, generate_dataset_audit
+from analysis.statistics import (
+    get_categorical_summary,
+    get_distribution_stats,
+    get_numeric_summary,
+)
+from components.chart_selector import get_available_chart_types, validate_chart_config
+from components.column_selector import classify_columns
+from components.data_preview import filter_preview_data, paginate_data
+from components.dataset_summary import extract_summary_metrics
+from utils.export_handler import (
+    generate_export_filename,
+    save_processed_dataset,
+    serialize_dataframe,
+)
+from utils.file_handler import dataset_format
+from utils.helpers import format_bytes
+from utils.history import (
+    get_file_path,
+    get_sample_datasets,
+    get_sample_file_path,
+    get_user_processed,
+    get_user_uploads,
+    save_history,
+)
+from visualization.chart_recommender import recommend_charts
+from visualization.charts import build_chart_from_config
+
+load_dotenv()
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+WEB_DIR = PROJECT_ROOT / "web"
+STATIC_DIR = WEB_DIR / "static"
+TEMPLATES_DIR = WEB_DIR / "templates"
+
+WORKSPACE_COOKIE = "myanalyst_ws"
+MAX_UNDO_STEPS = 15
+
+# In-memory workspace store keyed by browser cookie ID (no login required)
+_WORKSPACES: Dict[str, Dict[str, Any]] = {}
+_PLOTLY_JS_CACHE: Optional[str] = None
+
+
+class _UploadedFileAdapter:
+    """Adapts raw uploaded bytes to the file-like contract expected by utils.history & utils.file_handler."""
+
+    def __init__(self, filename: str, raw_bytes: bytes) -> None:
+        self.name = filename
+        self._raw = raw_bytes
+        self._buf = io.BytesIO(raw_bytes)
+
+    def getvalue(self) -> bytes:
+        return self._raw
+
+    def getbuffer(self) -> memoryview:
+        return memoryview(self._raw)
+
+    def read(self, *args: Any) -> bytes:
+        return self._buf.read(*args)
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        return self._buf.seek(offset, whence)
+
+
+def _get_workspace(request: Request) -> tuple[str, Dict[str, Any], bool]:
+    """Resolves or initializes an isolated workspace session without authentication."""
+    ws_id = request.cookies.get(WORKSPACE_COOKIE)
+    is_new = False
+    if not ws_id or not isinstance(ws_id, str) or len(ws_id) > 64:
+        ws_id = uuid.uuid4().hex
+        is_new = True
+    if ws_id not in _WORKSPACES:
+        _WORKSPACES[ws_id] = {
+            "df": None,
+            "original_df": None,
+            "filename": None,
+            "undo_stack": [],
+        }
+    return ws_id, _WORKSPACES[ws_id], is_new
+
+
+def _with_ws_cookie(response: Response, ws_id: str, is_new: bool) -> Response:
+    """Attaches workspace session cookie when newly allocated."""
+    if is_new:
+        response.set_cookie(
+            key=WORKSPACE_COOKIE,
+            value=ws_id,
+            httponly=True,
+            samesite="lax",
+        )
+    return response
+
+
+def _json_safe(val: Any) -> Any:
+    """Recursively converts pandas/numpy types and NaN/Inf values into strict JSON-safe primitives."""
+    if val is None:
+        return None
+    if isinstance(val, (bool, np.bool_)):
+        return bool(val)
+    if isinstance(val, (int, np.integer)):
+        return int(val)
+    if isinstance(val, (float, np.floating)):
+        fval = float(val)
+        return fval if math.isfinite(fval) else None
+    if isinstance(val, (pd.Timestamp,)):
+        return None if pd.isna(val) else val.isoformat()
+    if hasattr(val, "isoformat"):
+        try:
+            return val.isoformat()
+        except Exception:
+            return str(val)
+    if isinstance(val, (list, tuple)):
+        return [_json_safe(item) for item in val]
+    if isinstance(val, dict):
+        return {str(k): _json_safe(v) for k, v in val.items()}
+    try:
+        if pd.isna(val):
+            return None
+    except Exception:
+        pass
+    if isinstance(val, bytes):
+        return val.decode("utf-8", errors="replace")
+    return val if isinstance(val, str) else str(val)
+
+
+def _df_to_payload(df: Optional[pd.DataFrame], max_rows: Optional[int] = None) -> Dict[str, Any]:
+    """Serializes a DataFrame into {columns, rows} cleanly."""
+    if df is None or not isinstance(df, pd.DataFrame) or df.empty:
+        cols = [str(c) for c in df.columns] if isinstance(df, pd.DataFrame) else []
+        return {"columns": cols, "rows": []}
+
+    target = df.head(max_rows) if max_rows is not None else df
+    columns = [str(c) for c in target.columns]
+    rows = [[_json_safe(cell) for cell in row] for row in target.itertuples(index=False, name=None)]
+    return {"columns": columns, "rows": rows}
+
+
+def _active_summary(ws: Dict[str, Any]) -> Dict[str, Any]:
+    """Builds compact active dataset metadata for header/status sync."""
+    df = ws.get("df")
+    if df is None or not isinstance(df, pd.DataFrame):
+        return {
+            "loaded": False,
+            "filename": None,
+            "rows": 0,
+            "cols": 0,
+            "memory": "0 B",
+            "can_undo": False,
+            "can_reset": False,
+        }
+    try:
+        mem_bytes = int(df.memory_usage(deep=True).sum())
+    except Exception:
+        mem_bytes = 0
+    return {
+        "loaded": True,
+        "filename": ws.get("filename") or "Active Dataset",
+        "rows": int(len(df)),
+        "cols": int(df.shape[1]),
+        "memory": format_bytes(mem_bytes),
+        "can_undo": len(ws.get("undo_stack", [])) > 0,
+        "can_reset": ws.get("original_df") is not None and len(ws.get("undo_stack", [])) > 0,
+    }
+
+
+def _push_undo_and_update(ws: Dict[str, Any], new_df: pd.DataFrame) -> None:
+    """Stores a snapshot on the undo stack before updating the active DataFrame."""
+    prev_df = ws.get("df")
+    if isinstance(prev_df, pd.DataFrame):
+        stack = ws.setdefault("undo_stack", [])
+        stack.append(prev_df.copy(deep=True))
+        if len(stack) > MAX_UNDO_STEPS:
+            stack.pop(0)
+    ws["df"] = new_df
+
+
+def _parse_sqlite_tables_error(err_msg: str) -> Optional[List[str]]:
+    """Extracts available SQLite table names when dataset_format requests a table_name."""
+    match = re.search(r"Available tables are\s+(\[.*\])", err_msg)
+    if not match:
+        return None
+    try:
+        parsed = ast.literal_eval(match.group(1))
+        if isinstance(parsed, list):
+            return [str(t) for t in parsed]
+    except Exception:
+        return None
+    return None
+
+
+def _fig_to_json_dict(fig: Any) -> Optional[Dict[str, Any]]:
+    """Converts a Plotly Figure to a JSON dictionary compatible with Plotly.js."""
+    if fig is None:
+        return None
+    try:
+        return json.loads(fig.to_json())
+    except Exception:
+        return None
+
+
+def _call_llm_text(prompt: str) -> tuple[Optional[str], Optional[str]]:
+    """
+    Calls Gemini or OpenAI via standard HTTPS REST if API keys exist in .env.
+    Returns (response_text, error_message).
+    """
+    gemini_key = (os.getenv("GEMINI_API_KEY") or "").strip()
+    openai_key = (os.getenv("OPENAI_API_KEY") or "").strip()
+
+    if gemini_key:
+        url = (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"gemini-2.5-flash:generateContent?key={gemini_key}"
+        )
+        body = json.dumps({"contents": [{"parts": [{"text": prompt}]}]}).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            candidates = data.get("candidates", [])
+            if candidates:
+                parts = candidates[0].get("content", {}).get("parts", [])
+                text = "\n".join(p.get("text", "") for p in parts if p.get("text"))
+                if text.strip():
+                    return text, None
+            return None, "Gemini returned an empty response."
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="ignore")[:240]
+            return None, f"Gemini API error ({exc.code}): {detail}"
+        except Exception as exc:
+            return None, f"Gemini request failed: {exc}"
+
+    if openai_key:
+        url = "https://api.openai.com/v1/chat/completions"
+        body = json.dumps(
+            {
+                "model": "gpt-4o-mini",
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.2,
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {openai_key}",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            choices = data.get("choices", [])
+            if choices:
+                content = choices[0].get("message", {}).get("content", "")
+                if content.strip():
+                    return content, None
+            return None, "OpenAI returned an empty response."
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="ignore")[:240]
+            return None, f"OpenAI API error ({exc.code}): {detail}"
+        except Exception as exc:
+            return None, f"OpenAI request failed: {exc}"
+
+    return (
+        None,
+        "No GEMINI_API_KEY or OPENAI_API_KEY configured in .env. Switch to Python sandbox mode to run code directly against df.",
+    )
+
+
+# ==============================================================================
+# ROUTE HANDLERS
+# ==============================================================================
+
+
+async def index_page(request: Request) -> Response:
+    ws_id, _, is_new = _get_workspace(request)
+    index_path = TEMPLATES_DIR / "index.html"
+    return _with_ws_cookie(FileResponse(index_path, media_type="text/html"), ws_id, is_new)
+
+
+async def vendor_plotly_js(request: Request) -> Response:
+    global _PLOTLY_JS_CACHE
+    if _PLOTLY_JS_CACHE is None:
+        _PLOTLY_JS_CACHE = py_offline.get_plotlyjs()
+    return Response(
+        content=_PLOTLY_JS_CACHE,
+        media_type="application/javascript",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
+
+
+async def list_datasets_api(request: Request) -> Response:
+    ws_id, ws, is_new = _get_workspace(request)
+    payload = {
+        "samples": get_sample_datasets(),
+        "uploaded": get_user_uploads(),
+        "processed": get_user_processed(),
+        "active": _active_summary(ws),
+    }
+    return _with_ws_cookie(JSONResponse(payload), ws_id, is_new)
+
+
+async def select_dataset_api(request: Request) -> Response:
+    ws_id, ws, is_new = _get_workspace(request)
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "Invalid JSON body."}, status_code=400)
+
+    source = str(body.get("source") or "").strip().lower()
+    filename = str(body.get("filename") or "").strip()
+    table_name = body.get("table_name")
+
+    if not filename:
+        return JSONResponse({"error": "Filename is required."}, status_code=400)
+
+    try:
+        path = get_sample_file_path(filename) if source == "sample" else get_file_path(filename)
+        df = dataset_format(path, filename=filename, table_name=table_name)
+        ws["df"] = df
+        ws["original_df"] = df.copy(deep=True)
+        ws["filename"] = filename
+        ws["undo_stack"] = []
+        return _with_ws_cookie(JSONResponse({"active": _active_summary(ws)}), ws_id, is_new)
+    except ValueError as exc:
+        tables = _parse_sqlite_tables_error(str(exc))
+        if tables is not None:
+            return JSONResponse(
+                {"error": str(exc), "needs_table": True, "tables": tables},
+                status_code=409,
+            )
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    except FileNotFoundError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=404)
+    except Exception as exc:
+        return JSONResponse({"error": f"Failed to load '{filename}': {exc}"}, status_code=400)
+
+
+async def upload_dataset_api(request: Request) -> Response:
+    ws_id, ws, is_new = _get_workspace(request)
+    form = await request.form()
+    upload = form.get("file")
+    table_name = form.get("table_name")
+    if upload is None or not hasattr(upload, "read"):
+        return JSONResponse({"error": "No file provided."}, status_code=400)
+
+    filename = getattr(upload, "filename", None) or "uploaded_dataset.csv"
+    raw_bytes = await upload.read()
+    adapter = _UploadedFileAdapter(filename, raw_bytes)
+
+    try:
+        save_history(adapter)
+        adapter.seek(0)
+        df = dataset_format(adapter, filename=filename, table_name=table_name or None)
+        ws["df"] = df
+        ws["original_df"] = df.copy(deep=True)
+        ws["filename"] = filename
+        ws["undo_stack"] = []
+        return _with_ws_cookie(JSONResponse({"active": _active_summary(ws)}), ws_id, is_new)
+    except ValueError as exc:
+        tables = _parse_sqlite_tables_error(str(exc))
+        if tables is not None:
+            return JSONResponse(
+                {"error": str(exc), "needs_table": True, "tables": tables},
+                status_code=409,
+            )
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    except Exception as exc:
+        return JSONResponse({"error": f"Failed to parse '{filename}': {exc}"}, status_code=400)
+
+
+async def unload_dataset_api(request: Request) -> Response:
+    ws_id, ws, is_new = _get_workspace(request)
+    ws["df"] = None
+    ws["original_df"] = None
+    ws["filename"] = None
+    ws["undo_stack"] = []
+    return _with_ws_cookie(JSONResponse({"active": _active_summary(ws)}), ws_id, is_new)
+
+
+async def undo_dataset_api(request: Request) -> Response:
+    ws_id, ws, is_new = _get_workspace(request)
+    stack = ws.get("undo_stack", [])
+    if not stack:
+        return JSONResponse({"error": "Nothing to undo."}, status_code=400)
+    ws["df"] = stack.pop()
+    return _with_ws_cookie(JSONResponse({"active": _active_summary(ws)}), ws_id, is_new)
+
+
+async def reset_dataset_api(request: Request) -> Response:
+    ws_id, ws, is_new = _get_workspace(request)
+    orig = ws.get("original_df")
+    if orig is None:
+        return JSONResponse({"error": "No original dataset snapshot available."}, status_code=400)
+    ws["df"] = orig.copy(deep=True)
+    ws["undo_stack"] = []
+    return _with_ws_cookie(JSONResponse({"active": _active_summary(ws)}), ws_id, is_new)
+
+
+def _require_df(ws: Dict[str, Any]) -> Optional[pd.DataFrame]:
+    df = ws.get("df")
+    if df is None or not isinstance(df, pd.DataFrame) or df.empty:
+        return None
+    return df
+
+
+async def eda_overview_api(request: Request) -> Response:
+    ws_id, ws, is_new = _get_workspace(request)
+    df = _require_df(ws)
+    if df is None:
+        return JSONResponse({"error": "No active dataset loaded."}, status_code=400)
+
+    try:
+        health = calculate_health_score(df)
+        audit = generate_dataset_audit(df)
+        kpis = extract_summary_metrics(df=df, audit=audit)
+        col_types = classify_columns(df)
+
+        total_rows = len(df)
+        dictionary = []
+        for col in df.columns:
+            series = df[col]
+            non_null = int(series.notna().sum())
+            null_count = int(series.isna().sum())
+            fill_rate = round((non_null / total_rows) * 100.0, 1) if total_rows > 0 else 0.0
+            try:
+                unique_count = int(series.nunique(dropna=True))
+            except Exception:
+                unique_count = 0
+
+            if col in col_types.get("numeric", []):
+                analytical_type = "Numeric"
+            elif col in col_types.get("datetime", []):
+                analytical_type = "Datetime"
+            elif col in col_types.get("boolean", []):
+                analytical_type = "Boolean"
+            else:
+                analytical_type = "Categorical"
+
+            try:
+                sample_vals = series.dropna().unique()[:3]
+                sample_str = ", ".join(str(v) for v in sample_vals) if len(sample_vals) > 0 else "N/A"
+            except Exception:
+                sample_str = "Complex values"
+            if len(sample_str) > 50:
+                sample_str = sample_str[:47] + "..."
+
+            dictionary.append(
+                {
+                    "column": str(col),
+                    "analytical_type": analytical_type,
+                    "dtype": str(series.dtype),
+                    "non_null": non_null,
+                    "missing": null_count,
+                    "fill_rate": f"{fill_rate:.1f}%",
+                    "unique": unique_count,
+                    "samples": sample_str,
+                }
+            )
+
+        missing_df = get_missing_summary(df)
+        missing_overview = get_missingness_overview(df)
+        dup_summary = get_duplicate_summary(df)
+        num_summary = get_numeric_summary(df)
+        cat_summary = get_categorical_summary(df)
+        outliers_df = get_outliers_summary(df, method="iqr")
+
+        payload = {
+            "active": _active_summary(ws),
+            "health": _json_safe(health),
+            "kpis": _json_safe(kpis),
+            "warnings": _json_safe(audit.get("warnings", [])),
+            "column_types": _json_safe(col_types),
+            "dictionary": dictionary,
+            "missing": {
+                **_df_to_payload(missing_df),
+                "overview": _json_safe(missing_overview),
+                "columns_with_missing": _json_safe(missing_overview.get("columns_with_missing", [])),
+            },
+            "duplicates": {
+                "duplicate_count": int(dup_summary.get("duplicate_count", 0)),
+                "duplicate_pct": float(dup_summary.get("duplicate_pct", 0.0)),
+                "has_duplicates": bool(dup_summary.get("has_duplicates", False)),
+                "sample_rows": _df_to_payload(dup_summary.get("duplicate_rows"), max_rows=50),
+            },
+            "statistics": {
+                "numeric": _df_to_payload(num_summary),
+                "categorical": _df_to_payload(cat_summary),
+            },
+            "outliers": _df_to_payload(outliers_df),
+        }
+        return _with_ws_cookie(JSONResponse(payload), ws_id, is_new)
+    except Exception as exc:
+        return JSONResponse({"error": f"Failed to profile dataset: {exc}"}, status_code=400)
+
+
+async def eda_preview_api(request: Request) -> Response:
+    ws_id, ws, is_new = _get_workspace(request)
+    df = _require_df(ws)
+    if df is None:
+        return JSONResponse({"error": "No active dataset loaded."}, status_code=400)
+
+    search = request.query_params.get("search", "")
+    cols_param = request.query_params.get("cols", "")
+    page_raw = request.query_params.get("page", "1")
+    page_size_raw = request.query_params.get("page_size", "25")
+
+    try:
+        page = max(1, int(page_raw))
+    except ValueError:
+        page = 1
+
+    page_size: Any = "All" if page_size_raw.lower() == "all" else page_size_raw
+    selected_cols = [c for c in cols_param.split(",") if c] if cols_param else None
+
+    filtered = filter_preview_data(df, search_term=search, selected_columns=selected_cols)
+    sliced, info = paginate_data(filtered, page=page, page_size=page_size)
+
+    payload = {
+        **_df_to_payload(sliced),
+        "all_columns": [str(c) for c in df.columns],
+        "selected_columns": [str(c) for c in filtered.columns],
+        "pagination": _json_safe(info),
+    }
+    return _with_ws_cookie(JSONResponse(payload), ws_id, is_new)
+
+
+async def eda_preview_csv_api(request: Request) -> Response:
+    _, ws, _ = _get_workspace(request)
+    df = _require_df(ws)
+    if df is None:
+        return JSONResponse({"error": "No active dataset loaded."}, status_code=400)
+
+    search = request.query_params.get("search", "")
+    cols_param = request.query_params.get("cols", "")
+    page_raw = request.query_params.get("page", "1")
+    page_size_raw = request.query_params.get("page_size", "25")
+
+    try:
+        page = max(1, int(page_raw))
+    except ValueError:
+        page = 1
+
+    page_size: Any = "All" if page_size_raw.lower() == "all" else page_size_raw
+    selected_cols = [c for c in cols_param.split(",") if c] if cols_param else None
+
+    filtered = filter_preview_data(df, search_term=search, selected_columns=selected_cols)
+    sliced, _ = paginate_data(filtered, page=page, page_size=page_size)
+    csv_bytes = sliced.to_csv(index=False).encode("utf-8")
+
+    return Response(
+        content=csv_bytes,
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="data_preview.csv"'},
+    )
+
+
+async def eda_distribution_api(request: Request) -> Response:
+    ws_id, ws, is_new = _get_workspace(request)
+    df = _require_df(ws)
+    if df is None:
+        return JSONResponse({"error": "No active dataset loaded."}, status_code=400)
+
+    column = request.query_params.get("column", "")
+    if column not in df.columns:
+        return JSONResponse({"error": f"Column '{column}' not found."}, status_code=400)
+
+    stats = get_distribution_stats(df[column])
+    return _with_ws_cookie(JSONResponse(_json_safe(stats)), ws_id, is_new)
+
+
+async def eda_outliers_api(request: Request) -> Response:
+    ws_id, ws, is_new = _get_workspace(request)
+    df = _require_df(ws)
+    if df is None:
+        return JSONResponse({"error": "No active dataset loaded."}, status_code=400)
+
+    method = request.query_params.get("method", "iqr")
+    outliers_df = get_outliers_summary(df, method=method)
+    return _with_ws_cookie(JSONResponse(_df_to_payload(outliers_df)), ws_id, is_new)
+
+
+async def eda_correlations_api(request: Request) -> Response:
+    ws_id, ws, is_new = _get_workspace(request)
+    df = _require_df(ws)
+    if df is None:
+        return JSONResponse({"error": "No active dataset loaded."}, status_code=400)
+
+    method = request.query_params.get("method", "pearson").lower()
+    if method not in ("pearson", "spearman", "kendall"):
+        method = "pearson"
+
+    try:
+        threshold = float(request.query_params.get("threshold", "0.4"))
+    except ValueError:
+        threshold = 0.4
+    try:
+        top_n = int(request.query_params.get("top_n", "15"))
+    except ValueError:
+        top_n = 15
+    target = request.query_params.get("target", "")
+
+    corr_matrix = calculate_correlation_matrix(df, method=method)
+    overview = get_correlation_overview(df, threshold=0.85)
+    top_pairs = get_top_correlations(df, threshold=threshold, top_n=top_n, method=method)
+    target_pairs = (
+        get_target_correlations(df, target_column=target, method=method)
+        if target and target in df.columns
+        else pd.DataFrame()
+    )
+
+    fig_dict = None
+    if not corr_matrix.empty:
+        fig = px.imshow(
+            corr_matrix,
+            text_auto=".2f",
+            aspect="auto",
+            color_continuous_scale="RdBu_r",
+            zmin=-1.0,
+            zmax=1.0,
+            template="plotly_white",
+            labels=dict(color="Correlation"),
+        )
+        fig.update_layout(
+            title=f"Correlation Heatmap ({method.capitalize()})",
+            margin=dict(l=40, r=40, t=50, b=40),
+            height=460,
+        )
+        fig_dict = _fig_to_json_dict(fig)
+
+    payload = {
+        "overview": _json_safe(overview),
+        "top_pairs": _df_to_payload(top_pairs),
+        "target_pairs": _df_to_payload(target_pairs),
+        "figure": fig_dict,
+    }
+    return _with_ws_cookie(JSONResponse(payload), ws_id, is_new)
+
+
+async def eda_impute_api(request: Request) -> Response:
+    ws_id, ws, is_new = _get_workspace(request)
+    df = _require_df(ws)
+    if df is None:
+        return JSONResponse({"error": "No active dataset loaded."}, status_code=400)
+
+    body = await request.json()
+    scope = str(body.get("scope") or "auto")
+    column = body.get("column")
+    strategy = str(body.get("strategy") or "median").lower()
+    custom_value = body.get("custom_value")
+
+    if scope == "numeric":
+        clean_df = impute_missing_values(df, strategy=strategy if strategy in ("mean", "median") else "median")
+        msg = f"Imputed numeric columns using {strategy}."
+    elif scope == "auto":
+        clean_df = impute_missing_values(df, strategy="auto")
+        msg = "Applied automatic imputation (median for numeric, mode for categorical)."
+    elif scope == "column":
+        if not column or column not in df.columns:
+            return JSONResponse({"error": f"Column '{column}' not found."}, status_code=400)
+        clean_df = df.copy()
+        is_num = pd.api.types.is_numeric_dtype(clean_df[column])
+        if strategy == "mean" and is_num:
+            clean_df[column] = clean_df[column].fillna(clean_df[column].mean())
+        elif strategy == "median" and is_num:
+            clean_df[column] = clean_df[column].fillna(clean_df[column].median())
+        elif strategy == "mode":
+            modes = clean_df[column].mode(dropna=True)
+            if not modes.empty:
+                clean_df[column] = clean_df[column].fillna(modes.iloc[0])
+        elif strategy == "constant":
+            fill_val: Any = custom_value
+            if is_num:
+                try:
+                    fill_val = float(str(custom_value).strip())
+                except (ValueError, TypeError):
+                    return JSONResponse(
+                        {"error": f"Replacement value '{custom_value}' is not valid for numeric column '{column}'."},
+                        status_code=400,
+                    )
+            clean_df[column] = clean_df[column].fillna(fill_val)
+        elif strategy == "drop_rows":
+            clean_df = clean_df.dropna(subset=[column]).reset_index(drop=True)
+        else:
+            return JSONResponse({"error": f"Unsupported strategy '{strategy}'."}, status_code=400)
+        msg = f"Applied '{strategy}' imputation to column '{column}'."
+    else:
+        return JSONResponse({"error": f"Unsupported scope '{scope}'."}, status_code=400)
+
+    _push_undo_and_update(ws, clean_df)
+    return _with_ws_cookie(JSONResponse({"active": _active_summary(ws), "message": msg}), ws_id, is_new)
+
+
+async def eda_deduplicate_api(request: Request) -> Response:
+    ws_id, ws, is_new = _get_workspace(request)
+    df = _require_df(ws)
+    if df is None:
+        return JSONResponse({"error": "No active dataset loaded."}, status_code=400)
+
+    body = await request.json()
+    keep = str(body.get("keep") or "first")
+    clean_df, removed = drop_duplicates_clean(df, keep=keep)
+    _push_undo_and_update(ws, clean_df)
+    return _with_ws_cookie(
+        JSONResponse({"active": _active_summary(ws), "message": f"Removed {removed:,} duplicate row(s)."}),
+        ws_id,
+        is_new,
+    )
+
+
+async def eda_outliers_clean_api(request: Request) -> Response:
+    ws_id, ws, is_new = _get_workspace(request)
+    df = _require_df(ws)
+    if df is None:
+        return JSONResponse({"error": "No active dataset loaded."}, status_code=400)
+
+    body = await request.json()
+    action = str(body.get("action") or "cap")
+    column = body.get("column")
+    try:
+        factor = float(body.get("factor", 1.5))
+    except (ValueError, TypeError):
+        factor = 1.5
+
+    if action == "cap":
+        if not column or column not in df.columns:
+            return JSONResponse({"error": f"Column '{column}' not found."}, status_code=400)
+        clean_df, count = cap_outliers(df, column, factor=factor)
+        msg = f"Capped {count:,} outlier value(s) in '{column}'."
+    elif action == "drop_col":
+        if not column or column not in df.columns:
+            return JSONResponse({"error": f"Column '{column}' not found."}, status_code=400)
+        clean_df, count = drop_outliers(df, columns=[column], factor=factor)
+        msg = f"Dropped {count:,} outlier row(s) from '{column}'."
+    elif action == "drop_all":
+        clean_df, count = drop_outliers(df, factor=factor)
+        msg = f"Dropped {count:,} outlier row(s) across all numeric columns."
+    else:
+        return JSONResponse({"error": f"Unsupported outlier action '{action}'."}, status_code=400)
+
+    _push_undo_and_update(ws, clean_df)
+    return _with_ws_cookie(JSONResponse({"active": _active_summary(ws), "message": msg}), ws_id, is_new)
+
+
+async def export_download_api(request: Request) -> Response:
+    _, ws, _ = _get_workspace(request)
+    df = _require_df(ws)
+    if df is None:
+        return JSONResponse({"error": "No active dataset loaded."}, status_code=400)
+
+    fmt = request.query_params.get("format", "csv")
+    include_index = request.query_params.get("include_index", "false").lower() == "true"
+    custom_base = request.query_params.get("filename", "").strip()
+    table_name = request.query_params.get("table_name", "cleaned_data").strip() or "cleaned_data"
+
+    try:
+        file_bytes, mime, ext = serialize_dataframe(
+            df=df,
+            export_format=fmt,
+            include_index=include_index,
+            table_name=table_name,
+        )
+        if custom_base:
+            download_name = custom_base if custom_base.lower().endswith(ext) else f"{custom_base}{ext}"
+        else:
+            download_name = generate_export_filename(ws.get("filename"), fmt)
+        return Response(
+            content=file_bytes,
+            media_type=mime,
+            headers={"Content-Disposition": f'attachment; filename="{download_name}"'},
+        )
+    except Exception as exc:
+        return JSONResponse({"error": f"Export failed: {exc}"}, status_code=400)
+
+
+async def export_save_api(request: Request) -> Response:
+    ws_id, ws, is_new = _get_workspace(request)
+    df = _require_df(ws)
+    if df is None:
+        return JSONResponse({"error": "No active dataset loaded."}, status_code=400)
+
+    body = await request.json()
+    fmt = str(body.get("format") or "csv")
+    include_index = bool(body.get("include_index", False))
+    custom_name = (body.get("filename") or "").strip() or None
+    table_name = (body.get("table_name") or "cleaned_data").strip()
+
+    try:
+        _, saved_name = save_processed_dataset(
+            df=df,
+            original_filename=ws.get("filename"),
+            export_format=fmt,
+            include_index=include_index,
+            custom_name=custom_name,
+            table_name=table_name,
+        )
+        return _with_ws_cookie(JSONResponse({"saved_filename": saved_name}), ws_id, is_new)
+    except Exception as exc:
+        return JSONResponse({"error": f"Failed to save dataset: {exc}"}, status_code=400)
+
+
+async def viz_meta_api(request: Request) -> Response:
+    ws_id, ws, is_new = _get_workspace(request)
+    df = _require_df(ws)
+    if df is None:
+        return JSONResponse({"error": "No active dataset loaded."}, status_code=400)
+
+    payload = {
+        "available_charts": get_available_chart_types(df),
+        "column_types": _json_safe(classify_columns(df)),
+        "recommendations": _json_safe(recommend_charts(df, max_recommendations=4)),
+    }
+    return _with_ws_cookie(JSONResponse(payload), ws_id, is_new)
+
+
+async def viz_build_api(request: Request) -> Response:
+    ws_id, ws, is_new = _get_workspace(request)
+    df = _require_df(ws)
+    if df is None:
+        return JSONResponse({"error": "No active dataset loaded."}, status_code=400)
+
+    config = await request.json()
+    is_valid, err_msg = validate_chart_config(config)
+    if not is_valid:
+        return JSONResponse({"error": err_msg or "Invalid chart configuration."}, status_code=400)
+
+    try:
+        fig = build_chart_from_config(df, config)
+        chart_type = config.get("chart_type")
+        x = config.get("x")
+        y = config.get("y")
+
+        if chart_type == "Correlation Heatmap":
+            plotted_records = len(df)
+            metric_label = "Features analyzed"
+            metric_value = str(len(config.get("columns", [])))
+            excluded_nan = 0
+        else:
+            primary_col = x or y
+            plotted_records = int(df[primary_col].dropna().shape[0]) if primary_col in df.columns else len(df)
+            if y and y in df.columns and pd.api.types.is_numeric_dtype(df[y]):
+                metric_label = f"Mean ({y})"
+                metric_value = f"{df[y].mean():.2f}"
+            elif x and x in df.columns and pd.api.types.is_numeric_dtype(df[x]):
+                metric_label = f"Mean ({x})"
+                metric_value = f"{df[x].mean():.2f}"
+            else:
+                metric_label = "Color group"
+                metric_value = str(config.get("color") or "None")
+            active_cols = [c for c in [x, y, config.get("color")] if c and c in df.columns]
+            excluded_nan = int(df[active_cols].isna().any(axis=1).sum()) if active_cols else 0
+
+        payload = {
+            "figure": _fig_to_json_dict(fig),
+            "scope": {
+                "chart_type": chart_type,
+                "plotted_records": plotted_records,
+                "metric_label": metric_label,
+                "metric_value": metric_value,
+                "excluded_nan": excluded_nan,
+            },
+        }
+        return _with_ws_cookie(JSONResponse(payload), ws_id, is_new)
+    except Exception as exc:
+        return JSONResponse({"error": f"Unable to build chart: {exc}"}, status_code=400)
+
+
+async def viz_export_html_api(request: Request) -> Response:
+    _, ws, _ = _get_workspace(request)
+    df = _require_df(ws)
+    if df is None:
+        return JSONResponse({"error": "No active dataset loaded."}, status_code=400)
+
+    config = await request.json()
+    is_valid, err_msg = validate_chart_config(config)
+    if not is_valid:
+        return JSONResponse({"error": err_msg or "Invalid chart configuration."}, status_code=400)
+
+    try:
+        fig = build_chart_from_config(df, config)
+        buf = io.StringIO()
+        fig.write_html(buf, include_plotlyjs="cdn")
+        return Response(content=buf.getvalue().encode("utf-8"), media_type="text/html")
+    except Exception as exc:
+        return JSONResponse({"error": f"HTML export failed: {exc}"}, status_code=400)
+
+
+async def agent_context_api(request: Request) -> Response:
+    ws_id, ws, is_new = _get_workspace(request)
+    df = _require_df(ws)
+    if df is None:
+        return JSONResponse({"error": "No active dataset loaded."}, status_code=400)
+
+    has_gemini = bool((os.getenv("GEMINI_API_KEY") or "").strip())
+    has_openai = bool((os.getenv("OPENAI_API_KEY") or "").strip())
+    has_llm = has_gemini or has_openai
+
+    if has_gemini:
+        llm_status = "LLM ready (GEMINI_API_KEY configured in .env)"
+    elif has_openai:
+        llm_status = "LLM ready (OPENAI_API_KEY configured in .env)"
+    else:
+        llm_status = "No LLM API key active; Python sandbox mode runs offline."
+
+    col_types = classify_columns(df)
+    num_cols = col_types.get("numeric", [])
+    cat_cols = col_types.get("categorical", [])
+
+    starters: List[Dict[str, str]] = [
+        {
+            "label": "Summarize numeric distributions",
+            "prompt": "Summarize the key statistics for all numeric columns in this dataset.",
+            "code": "result_df = df.describe(include='all').T.reset_index().rename(columns={'index': 'column'})",
+        }
+    ]
+    if num_cols and cat_cols:
+        nc, cc = num_cols[0], cat_cols[0]
+        starters.append(
+            {
+                "label": f"Top {cc} groups by mean {nc}",
+                "prompt": f"Show the top 10 '{cc}' categories ranked by mean '{nc}' with a bar chart.",
+                "code": (
+                    "import plotly.express as px\n"
+                    f"result_df = df.groupby({cc!r}, as_index=False)[{nc!r}].mean().sort_values(by={nc!r}, ascending=False).head(10)\n"
+                    f"fig = px.bar(result_df, x={cc!r}, y={nc!r}, title='Top {cc} by Mean {nc}')"
+                ),
+            }
+        )
+    if num_cols:
+        nc = num_cols[0]
+        starters.append(
+            {
+                "label": f"Plot {nc} distribution",
+                "prompt": f"Plot a histogram of '{nc}' and compute its mean and median.",
+                "code": (
+                    "import plotly.express as px\n"
+                    f"fig = px.histogram(df, x={nc!r}, nbins=30, title='Distribution of {nc}')\n"
+                    f"result = f'Mean: {{df[{nc!r}].mean():.2f}}, Median: {{df[{nc!r}].median():.2f}}'"
+                ),
+            }
+        )
+
+    payload = {
+        "context": format_dataset_context(df),
+        "has_llm": has_llm,
+        "llm_status": llm_status,
+        "starters": starters,
+    }
+    return _with_ws_cookie(JSONResponse(payload), ws_id, is_new)
+
+
+async def agent_run_api(request: Request) -> Response:
+    ws_id, ws, is_new = _get_workspace(request)
+    df = _require_df(ws)
+    if df is None:
+        return JSONResponse({"error": "No active dataset loaded."}, status_code=400)
+
+    body = await request.json()
+    mode = str(body.get("mode") or "code")
+
+    if mode == "code":
+        code = str(body.get("code") or "")
+        res = execute_code(code, df=df)
+        payload = {
+            "success": res.success,
+            "thought": None,
+            "code": code,
+            "summary": f"Executed in {res.execution_time:.3f}s." if res.success else None,
+            "result_df": _df_to_payload(res.result_df, max_rows=200) if res.result_df is not None else None,
+            "fig": _fig_to_json_dict(res.fig),
+            "result": _json_safe(res.result),
+            "stdout": res.stdout,
+            "error": res.error,
+        }
+        return _with_ws_cookie(JSONResponse(payload), ws_id, is_new)
+
+    # Natural language mode using agent/prompts.py + agent/tools.py with self-repair loop
+    user_query = str(body.get("prompt") or "").strip()
+    history = body.get("history") or []
+    if not user_query:
+        return JSONResponse({"error": "Please enter a question."}, status_code=400)
+
+    prompt = build_analyst_prompt(user_query=user_query, df=df, conversation_history=history)
+    raw_text, llm_err = _call_llm_text(prompt)
+    if llm_err or not raw_text:
+        return JSONResponse({"error": llm_err or "LLM call failed."}, status_code=400)
+
+    parsed = parse_agent_response(raw_text)
+    code = parsed.get("code")
+    thought = parsed.get("thought")
+    summary = parsed.get("summary")
+
+    if not code:
+        payload = {
+            "success": True,
+            "thought": thought,
+            "code": None,
+            "summary": summary or raw_text,
+            "result_df": None,
+            "fig": None,
+            "result": None,
+            "stdout": "",
+            "error": None,
+        }
+        return _with_ws_cookie(JSONResponse(payload), ws_id, is_new)
+
+    res = execute_code(code, df=df)
+    retries = 0
+    while not res.success and retries < 2:
+        retries += 1
+        repair_prompt = build_error_correction_prompt(
+            user_query=user_query,
+            failed_code=code,
+            error_traceback=res.traceback or res.error or "Unknown error",
+            df=df,
+        )
+        repaired_text, repair_err = _call_llm_text(repair_prompt)
+        if repair_err or not repaired_text:
+            break
+        repaired_parsed = parse_agent_response(repaired_text)
+        if not repaired_parsed.get("code"):
+            break
+        code = repaired_parsed["code"]
+        thought = repaired_parsed.get("thought") or thought
+        summary = repaired_parsed.get("summary") or summary
+        res = execute_code(code, df=df)
+
+    payload = {
+        "success": res.success,
+        "thought": thought,
+        "code": code,
+        "summary": summary,
+        "result_df": _df_to_payload(res.result_df, max_rows=200) if res.result_df is not None else None,
+        "fig": _fig_to_json_dict(res.fig),
+        "result": _json_safe(res.result),
+        "stdout": res.stdout,
+        "error": res.error,
+    }
+    return _with_ws_cookie(JSONResponse(payload), ws_id, is_new)
+
+
+routes = [
+    Route("/", index_page, methods=["GET"]),
+    Route("/vendor/plotly.min.js", vendor_plotly_js, methods=["GET"]),
+    Route("/api/datasets", list_datasets_api, methods=["GET"]),
+    Route("/api/datasets/select", select_dataset_api, methods=["POST"]),
+    Route("/api/datasets/upload", upload_dataset_api, methods=["POST"]),
+    Route("/api/datasets/unload", unload_dataset_api, methods=["POST"]),
+    Route("/api/datasets/undo", undo_dataset_api, methods=["POST"]),
+    Route("/api/datasets/reset", reset_dataset_api, methods=["POST"]),
+    Route("/api/eda/overview", eda_overview_api, methods=["GET"]),
+    Route("/api/eda/preview", eda_preview_api, methods=["GET"]),
+    Route("/api/eda/preview_csv", eda_preview_csv_api, methods=["GET"]),
+    Route("/api/eda/distribution", eda_distribution_api, methods=["GET"]),
+    Route("/api/eda/outliers", eda_outliers_api, methods=["GET"]),
+    Route("/api/eda/correlations", eda_correlations_api, methods=["GET"]),
+    Route("/api/eda/clean/impute", eda_impute_api, methods=["POST"]),
+    Route("/api/eda/clean/deduplicate", eda_deduplicate_api, methods=["POST"]),
+    Route("/api/eda/clean/outliers", eda_outliers_clean_api, methods=["POST"]),
+    Route("/api/export/download", export_download_api, methods=["GET"]),
+    Route("/api/export/save", export_save_api, methods=["POST"]),
+    Route("/api/viz/meta", viz_meta_api, methods=["GET"]),
+    Route("/api/viz/build", viz_build_api, methods=["POST"]),
+    Route("/api/viz/export_html", viz_export_html_api, methods=["POST"]),
+    Route("/api/agent/context", agent_context_api, methods=["GET"]),
+    Route("/api/agent/run", agent_run_api, methods=["POST"]),
+    Mount("/static", app=StaticFiles(directory=str(STATIC_DIR)), name="static"),
+]
+
+app = Starlette(debug=False, routes=routes)
+
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="127.0.0.1", port=8000)
