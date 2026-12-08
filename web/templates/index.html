@@ -1,0 +1,672 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MyAnalyst: Data Analysis Workbench</title>
+  <meta name="description" content="Exploratory data analysis, interactive Plotly visualizations, and sandboxed AI data querying in a clean web workbench.">
+  <link rel="preconnect" href="https://api.fontshare.com" crossorigin>
+  <link rel="preconnect" href="https://fonts.googleapis.com" crossorigin>
+  <link href="https://api.fontshare.com/v2/css?f[]=general-sans@400,500,600&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/app.css">
+  <script defer src="/vendor/plotly.min.js"></script>
+  <script defer src="/static/app.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="container topbar__inner">
+        <a class="brand" href="#eda" aria-label="MyAnalyst home">
+          <span class="brand__mark" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M2.5 13V8.5M6.2 13V5M9.8 13V7M13.5 13V3"/>
+            </svg>
+          </span>
+          <span>MyAnalyst</span>
+        </a>
+
+        <nav class="primary-tabs" role="tablist" aria-label="Workspace views">
+          <button type="button" class="primary-tab" role="tab" id="tab-eda" aria-controls="panel-eda" aria-selected="true" data-view="eda">Exploratory analysis</button>
+          <button type="button" class="primary-tab" role="tab" id="tab-viz" aria-controls="panel-viz" aria-selected="false" data-view="viz" tabindex="-1">Visualizations</button>
+          <button type="button" class="primary-tab" role="tab" id="tab-ask" aria-controls="panel-ask" aria-selected="false" data-view="ask" tabindex="-1">Ask your data</button>
+        </nav>
+
+        <div class="topbar__actions">
+          <div class="dataset-pill" id="active-dataset-pill" hidden>
+            <span class="dataset-pill__name" id="active-dataset-name"></span>
+            <span class="dataset-pill__dims" id="active-dataset-dims"></span>
+          </div>
+          <button type="button" class="btn btn--card btn--sm" id="btn-undo" hidden disabled>Undo</button>
+          <button type="button" class="btn btn--quiet btn--sm" id="btn-reset-data" hidden disabled>Reset</button>
+          <button type="button" class="btn btn--quiet btn--sm" id="btn-unload-data" hidden>Unload</button>
+          <button type="button" class="btn btn--ink btn--sm" id="btn-open-sources">Load dataset</button>
+        </div>
+      </div>
+    </header>
+
+    <main id="main" class="workspace-main">
+      <div class="container">
+        <div id="global-status" class="status-bar" role="status" aria-live="polite" hidden>
+          <span id="global-status-text"></span>
+          <button type="button" class="btn btn--quiet btn--sm" id="btn-dismiss-status">Dismiss</button>
+        </div>
+
+        <!-- Empty Workbench State (No Login Required) -->
+        <section id="view-empty" class="empty-workbench" aria-labelledby="empty-heading">
+          <div class="empty-workbench__lead">
+            <h1 id="empty-heading">Load a dataset to inspect, clean, visualize, and query.</h1>
+            <p class="lead">Upload a local file or pick a built-in sample dataset to open the exploratory dashboard, chart studio, and sandboxed Python analyst directly.</p>
+
+            <label class="dropzone" id="empty-dropzone" for="empty-file-input">
+              <input type="file" id="empty-file-input" accept=".csv,.xlsx,.xls,.json,.parquet,.feather,.db,.sqlite,.sqlite3">
+              <span class="dropzone__title">Drop a dataset here or choose a file</span>
+              <span class="dropzone__hint">Supports CSV, Excel, JSON, Parquet, Feather, and SQLite databases</span>
+            </label>
+          </div>
+
+          <div class="source-panel">
+            <div class="panel-section__head">
+              <div>
+                <h2>Available datasets</h2>
+                <p class="panel-section__sub">Open any sample or previously saved workspace file immediately.</p>
+              </div>
+              <button type="button" class="btn btn--quiet btn--sm" id="btn-refresh-sources">Refresh</button>
+            </div>
+
+            <div id="empty-sources-loading" class="loading-skeleton">Loading datasets…</div>
+
+            <div id="empty-samples-wrap" hidden>
+              <h3>Sample datasets</h3>
+              <ul class="source-list" id="empty-sample-list"></ul>
+            </div>
+
+            <div id="empty-workspace-wrap" hidden>
+              <h3>Workspace files</h3>
+              <ul class="source-list" id="empty-workspace-list"></ul>
+            </div>
+          </div>
+        </section>
+
+        <!-- Active Dataset Views -->
+        <div id="workspace-views" hidden>
+          <!-- TAB 1: EXPLORATORY ANALYSIS -->
+          <section id="panel-eda" role="tabpanel" aria-labelledby="tab-eda">
+            <!-- Health Audit Cotton Sheet -->
+            <div class="health-sheet" aria-labelledby="health-heading">
+              <div class="health-sheet__top">
+                <div class="health-sheet__summary">
+                  <h1 id="health-heading">Dataset health audit</h1>
+                  <p class="panel-section__sub" id="health-summary-text">Evaluating dataset hygiene…</p>
+                </div>
+                <div class="health-sheet__grade-block">
+                  <span class="grade-stamp grade-stamp--a" id="health-grade-badge">Grade A</span>
+                  <span class="health-score-num" id="health-score-num">0.0 / 100</span>
+                </div>
+              </div>
+
+              <div class="health-meter" aria-hidden="true">
+                <div class="health-meter__fill" id="health-meter-fill" style="transform: scaleX(0)"></div>
+              </div>
+
+              <div class="deductions-row" id="health-deductions">
+                <div class="deduction-item">
+                  <span class="deduction-item__label">Missing values</span>
+                  <span class="deduction-item__val" id="ded-missing">0 pts</span>
+                </div>
+                <div class="deduction-item">
+                  <span class="deduction-item__label">Duplicate rows</span>
+                  <span class="deduction-item__val" id="ded-duplicates">0 pts</span>
+                </div>
+                <div class="deduction-item">
+                  <span class="deduction-item__label">Severe outliers</span>
+                  <span class="deduction-item__val" id="ded-outliers">0 pts</span>
+                </div>
+                <div class="deduction-item">
+                  <span class="deduction-item__label">Constant columns</span>
+                  <span class="deduction-item__val" id="ded-constant">0 pts</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- 5-Column KPI Hairline Strip -->
+            <div class="kpi-strip" aria-label="Dataset summary metrics">
+              <div class="kpi-cell">
+                <span class="kpi-cell__label">Total rows</span>
+                <span class="kpi-cell__value" id="kpi-rows">0</span>
+                <span class="kpi-cell__sub">Observations</span>
+              </div>
+              <div class="kpi-cell">
+                <span class="kpi-cell__label">Total columns</span>
+                <span class="kpi-cell__value" id="kpi-cols">0</span>
+                <span class="kpi-cell__sub">Features</span>
+              </div>
+              <div class="kpi-cell">
+                <span class="kpi-cell__label">Missing cells</span>
+                <span class="kpi-cell__value" id="kpi-missing-pct">0.0%</span>
+                <span class="kpi-cell__sub" id="kpi-missing-count">0 cells</span>
+              </div>
+              <div class="kpi-cell">
+                <span class="kpi-cell__label">Duplicate rows</span>
+                <span class="kpi-cell__value" id="kpi-dup-pct">0.0%</span>
+                <span class="kpi-cell__sub" id="kpi-dup-count">0 rows</span>
+              </div>
+              <div class="kpi-cell">
+                <span class="kpi-cell__label">Memory footprint</span>
+                <span class="kpi-cell__value" id="kpi-memory">0 B</span>
+                <span class="kpi-cell__sub">In-memory</span>
+              </div>
+            </div>
+
+            <!-- Diagnostic Warnings -->
+            <details class="alerts-details" id="eda-alerts-details">
+              <summary>
+                <span id="eda-alerts-title">Diagnostic alerts</span>
+                <span class="badge" id="eda-alerts-count">0</span>
+              </summary>
+              <ul class="alerts-list" id="eda-alerts-list"></ul>
+            </details>
+
+            <!-- EDA Sub-tabs -->
+            <div class="subtabs" role="tablist" aria-label="Exploratory analysis sections">
+              <button type="button" class="subtab" role="tab" id="subtab-overview" aria-controls="subpanel-overview" aria-selected="true" data-subtab="overview">Overview &amp; dictionary</button>
+              <button type="button" class="subtab" role="tab" id="subtab-missing" aria-controls="subpanel-missing" aria-selected="false" data-subtab="missing" tabindex="-1">Missing &amp; duplicates</button>
+              <button type="button" class="subtab" role="tab" id="subpanel-dist" aria-controls="subpanel-dist" aria-selected="false" data-subtab="dist" tabindex="-1">Distributions &amp; outliers</button>
+              <button type="button" class="subtab" role="tab" id="subpanel-corr" aria-controls="subpanel-corr" aria-selected="false" data-subtab="corr" tabindex="-1">Correlations</button>
+              <button type="button" class="subtab" role="tab" id="subpanel-export" aria-controls="subpanel-export" aria-selected="false" data-subtab="export" tabindex="-1">Export</button>
+            </div>
+
+            <!-- Sub-tab A: Overview & Dictionary -->
+            <div id="subpanel-overview" role="tabpanel" aria-labelledby="subtab-overview">
+              <div class="panel-section">
+                <div class="panel-section__head">
+                  <div>
+                    <h2>Interactive data preview</h2>
+                    <p class="panel-section__sub" id="preview-status-text">Showing rows</p>
+                  </div>
+                  <div class="toolbar">
+                    <div class="field">
+                      <label class="field__label" for="preview-search">Search rows</label>
+                      <input class="input" type="search" id="preview-search" placeholder="Filter text across columns…">
+                    </div>
+                    <div class="field">
+                      <label class="field__label" for="preview-page-size">Rows per page</label>
+                      <select class="select" id="preview-page-size">
+                        <option value="10">10</option>
+                        <option value="25" selected>25</option>
+                        <option value="50">50</option>
+                        <option value="100">100</option>
+                        <option value="All">All</option>
+                      </select>
+                    </div>
+                  </div>
+                </div>
+
+                <details class="alerts-details">
+                  <summary>
+                    <span>Visible columns filter</span>
+                    <span class="badge" id="preview-cols-count">All</span>
+                  </summary>
+                  <div class="col-checklist" id="preview-col-checklist"></div>
+                </details>
+
+                <div class="table-wrap" id="preview-table-wrap"></div>
+
+                <div class="table-footer">
+                  <div class="pagination">
+                    <button type="button" class="btn btn--card btn--sm" id="btn-preview-prev">Previous</button>
+                    <span id="preview-page-label">Page 1 of 1</span>
+                    <button type="button" class="btn btn--card btn--sm" id="btn-preview-next">Next</button>
+                  </div>
+                  <button type="button" class="btn btn--quiet btn--sm" id="btn-preview-csv">Download view CSV</button>
+                </div>
+              </div>
+
+              <div class="panel-section">
+                <div>
+                  <h2>Column data dictionary</h2>
+                  <p class="panel-section__sub">Analytical types, fill rates, cardinality, and sample values for every column.</p>
+                </div>
+                <div class="table-wrap" id="dictionary-table-wrap"></div>
+              </div>
+            </div>
+
+            <!-- Sub-tab B: Missing & Duplicates -->
+            <div id="subpanel-missing" role="tabpanel" aria-labelledby="subtab-missing" hidden>
+              <div class="panel-section">
+                <div>
+                  <h2>Missing values breakdown</h2>
+                  <p class="panel-section__sub">Inspect missing counts per column and apply targeted or automatic imputation.</p>
+                </div>
+                <div class="table-wrap" id="missing-table-wrap"></div>
+
+                <form class="well" id="form-impute">
+                  <h3>Impute missing values</h3>
+                  <div class="control-grid">
+                    <div class="field">
+                      <label class="field__label" for="impute-scope">Target scope</label>
+                      <select class="select" id="impute-scope">
+                        <option value="column">Specific column</option>
+                        <option value="numeric">All numeric columns</option>
+                        <option value="auto">Entire dataset (median + mode)</option>
+                      </select>
+                    </div>
+                    <div class="field" id="impute-col-wrap">
+                      <label class="field__label" for="impute-column">Column</label>
+                      <select class="select" id="impute-column"></select>
+                    </div>
+                    <div class="field" id="impute-strat-wrap">
+                      <label class="field__label" for="impute-strategy">Strategy</label>
+                      <select class="select" id="impute-strategy">
+                        <option value="median">Median</option>
+                        <option value="mean">Mean</option>
+                        <option value="mode">Mode</option>
+                        <option value="constant">Custom constant</option>
+                        <option value="drop_rows">Drop rows with missing</option>
+                      </select>
+                    </div>
+                    <div class="field" id="impute-custom-wrap" hidden>
+                      <label class="field__label" for="impute-custom-value">Replacement value</label>
+                      <input class="input" type="text" id="impute-custom-value" value="0">
+                    </div>
+                  </div>
+                  <div class="toolbar">
+                    <button type="submit" class="btn btn--ink">Apply imputation</button>
+                  </div>
+                </form>
+              </div>
+
+              <div class="panel-section">
+                <div class="panel-section__head">
+                  <div>
+                    <h2>Duplicate rows &amp; deduplication</h2>
+                    <p class="panel-section__sub" id="dup-summary-text">Checking duplicate records…</p>
+                  </div>
+                </div>
+                <div class="table-wrap" id="dup-table-wrap" hidden></div>
+                <form class="well" id="form-dedup">
+                  <div class="control-grid">
+                    <div class="field">
+                      <label class="field__label" for="dedup-keep">Deduplication rule</label>
+                      <select class="select" id="dedup-keep">
+                        <option value="first">Keep first occurrence</option>
+                        <option value="last">Keep last occurrence</option>
+                        <option value="drop_all">Drop all duplicate occurrences</option>
+                      </select>
+                    </div>
+                    <div class="toolbar">
+                      <button type="submit" class="btn btn--ink" id="btn-dedup-submit">Remove duplicate rows</button>
+                    </div>
+                  </div>
+                </form>
+              </div>
+            </div>
+
+            <!-- Sub-tab C: Distributions & Outliers -->
+            <div id="subpanel-dist" role="tabpanel" aria-labelledby="subtab-dist" hidden>
+              <div class="panel-section">
+                <div class="panel-section__head">
+                  <div>
+                    <h2>Descriptive statistics</h2>
+                    <p class="panel-section__sub">Quartiles, variance, skewness, kurtosis, and categorical mode frequencies.</p>
+                  </div>
+                  <div class="seg-row" role="group" aria-label="Statistics feature type">
+                    <button type="button" class="seg-btn" id="btn-stat-numeric" aria-pressed="true">Numeric</button>
+                    <button type="button" class="seg-btn" id="btn-stat-categorical" aria-pressed="false">Categorical</button>
+                  </div>
+                </div>
+                <div class="table-wrap" id="stats-table-wrap"></div>
+              </div>
+
+              <div class="panel-section">
+                <div class="well">
+                  <div class="panel-section__head">
+                    <div>
+                      <h3>Feature distribution shape inspector</h3>
+                      <p class="panel-section__sub">Inspect skewness and tail heaviness for individual numeric features.</p>
+                    </div>
+                    <div class="field">
+                      <label class="field__label" for="dist-inspect-col">Numeric column</label>
+                      <select class="select" id="dist-inspect-col"></select>
+                    </div>
+                  </div>
+                  <div class="deductions-row" id="dist-shape-metrics">
+                    <div class="deduction-item">
+                      <span class="deduction-item__label">Skewness</span>
+                      <span class="deduction-item__val" id="dist-skew-val">N/A</span>
+                    </div>
+                    <div class="deduction-item">
+                      <span class="deduction-item__label">Shape</span>
+                      <span class="deduction-item__val" id="dist-skew-interp">N/A</span>
+                    </div>
+                    <div class="deduction-item">
+                      <span class="deduction-item__label">Kurtosis</span>
+                      <span class="deduction-item__val" id="dist-kurt-val">N/A</span>
+                    </div>
+                    <div class="deduction-item">
+                      <span class="deduction-item__label">Tail weight</span>
+                      <span class="deduction-item__val" id="dist-kurt-interp">N/A</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="panel-section">
+                <div class="panel-section__head">
+                  <div>
+                    <h2>Outlier detection &amp; treatment</h2>
+                    <p class="panel-section__sub">Identify anomalies via IQR or Z-Score and apply Winsorization capping or row removal.</p>
+                  </div>
+                  <div class="field">
+                    <label class="field__label" for="outlier-detect-method">Detection method</label>
+                    <select class="select" id="outlier-detect-method">
+                      <option value="iqr">IQR (Tukey 1.5x)</option>
+                      <option value="zscore">Z-Score (threshold 3.0)</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="table-wrap" id="outliers-table-wrap"></div>
+
+                <form class="well" id="form-outliers">
+                  <h3>Treat numeric outliers</h3>
+                  <div class="control-grid">
+                    <div class="field">
+                      <label class="field__label" for="outlier-action">Treatment action</label>
+                      <select class="select" id="outlier-action">
+                        <option value="cap">Winsorize (cap to IQR bounds)</option>
+                        <option value="drop_col">Drop outlier rows (selected column)</option>
+                        <option value="drop_all">Drop outlier rows (all numeric columns)</option>
+                      </select>
+                    </div>
+                    <div class="field" id="outlier-col-wrap">
+                      <label class="field__label" for="outlier-column">Target column</label>
+                      <select class="select" id="outlier-column"></select>
+                    </div>
+                    <div class="field">
+                      <label class="field__label" for="outlier-factor">IQR factor</label>
+                      <input class="input" type="number" id="outlier-factor" value="1.5" min="1.0" max="4.0" step="0.25">
+                    </div>
+                  </div>
+                  <div class="toolbar">
+                    <button type="submit" class="btn btn--ink">Apply outlier treatment</button>
+                  </div>
+                </form>
+              </div>
+            </div>
+
+            <!-- Sub-tab D: Correlations -->
+            <div id="subpanel-corr" role="tabpanel" aria-labelledby="subtab-corr" hidden>
+              <div class="panel-section">
+                <div class="panel-section__head">
+                  <div>
+                    <h2>Correlation matrix &amp; relationships</h2>
+                    <p class="panel-section__sub" id="corr-multicollinearity-text">Evaluating pairwise numeric correlations…</p>
+                  </div>
+                  <div class="toolbar">
+                    <div class="field">
+                      <label class="field__label" for="corr-method">Method</label>
+                      <select class="select" id="corr-method">
+                        <option value="pearson">Pearson</option>
+                        <option value="spearman">Spearman</option>
+                        <option value="kendall">Kendall</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label class="field__label" for="corr-threshold">Min |r|</label>
+                      <input class="input" type="number" id="corr-threshold" value="0.4" min="0" max="1" step="0.05">
+                    </div>
+                    <div class="field">
+                      <label class="field__label" for="corr-topn">Max pairs</label>
+                      <input class="input" type="number" id="corr-topn" value="15" min="5" max="50" step="5">
+                    </div>
+                  </div>
+                </div>
+
+                <div class="chart-stage">
+                  <div class="plotly-mount" id="corr-heatmap-mount"></div>
+                </div>
+              </div>
+
+              <div class="panel-section">
+                <h3>Top correlated pairs</h3>
+                <div class="table-wrap" id="corr-pairs-wrap"></div>
+              </div>
+
+              <div class="panel-section">
+                <div class="panel-section__head">
+                  <div>
+                    <h3>Target feature association</h3>
+                    <p class="panel-section__sub">Rank all numeric features against a target variable.</p>
+                  </div>
+                  <div class="field">
+                    <label class="field__label" for="corr-target-col">Target column</label>
+                    <select class="select" id="corr-target-col"></select>
+                  </div>
+                </div>
+                <div class="table-wrap" id="corr-target-wrap"></div>
+              </div>
+            </div>
+
+            <!-- Sub-tab E: Export -->
+            <div id="subpanel-export" role="tabpanel" aria-labelledby="subtab-export" hidden>
+              <div class="panel-section">
+                <div>
+                  <h2>Export cleaned dataset</h2>
+                  <p class="panel-section__sub">Download directly to your browser or save into workspace storage (`data/processed/`).</p>
+                </div>
+
+                <form class="well" id="form-export">
+                  <div class="control-grid">
+                    <div class="field">
+                      <label class="field__label" for="export-format">File format</label>
+                      <select class="select" id="export-format">
+                        <option value="csv">CSV (.csv)</option>
+                        <option value="excel">Excel (.xlsx)</option>
+                        <option value="json">JSON (.json)</option>
+                        <option value="parquet">Parquet (.parquet)</option>
+                        <option value="sqlite">SQLite Database (.db)</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label class="field__label" for="export-filename">Custom base filename (optional)</label>
+                      <input class="input" type="text" id="export-filename" placeholder="Auto-generated with timestamp">
+                    </div>
+                    <div class="field">
+                      <label class="field__label" for="export-table-name">Sheet or SQLite table name</label>
+                      <input class="input" type="text" id="export-table-name" value="cleaned_data">
+                    </div>
+                  </div>
+                  <label class="col-chip">
+                    <input type="checkbox" id="export-include-index">
+                    <span>Include DataFrame row index</span>
+                  </label>
+                  <div class="toolbar">
+                    <button type="button" class="btn btn--ink" id="btn-export-download">Download file</button>
+                    <button type="button" class="btn btn--card" id="btn-export-save">Save to workspace</button>
+                  </div>
+                </form>
+              </div>
+            </div>
+          </section>
+
+          <!-- TAB 2: VISUALIZATIONS -->
+          <section id="panel-viz" role="tabpanel" aria-labelledby="tab-viz" hidden>
+            <div class="panel-section">
+              <div>
+                <h1>Visualization studio</h1>
+                <p class="panel-section__sub">Click any automated recommendation below or map dimensions manually.</p>
+              </div>
+              <div class="rec-grid" id="viz-rec-grid"></div>
+            </div>
+
+            <div class="panel-section">
+              <form class="well" id="form-viz-builder">
+                <div class="panel-section__head">
+                  <h2>Chart builder</h2>
+                  <button type="submit" class="btn btn--ink">Render chart</button>
+                </div>
+                <div class="control-grid" id="viz-controls-grid">
+                  <div class="field">
+                    <label class="field__label" for="viz-chart-type">Chart type</label>
+                    <select class="select" id="viz-chart-type"></select>
+                  </div>
+                  <div class="field" id="viz-x-wrap">
+                    <label class="field__label" for="viz-x">X-axis / primary column</label>
+                    <select class="select" id="viz-x"></select>
+                  </div>
+                  <div class="field" id="viz-y-wrap">
+                    <label class="field__label" for="viz-y">Y-axis / metric column</label>
+                    <select class="select" id="viz-y"></select>
+                  </div>
+                  <div class="field" id="viz-color-wrap">
+                    <label class="field__label" for="viz-color">Color / group (optional)</label>
+                    <select class="select" id="viz-color"></select>
+                  </div>
+                  <div class="field" id="viz-agg-wrap" hidden>
+                    <label class="field__label" for="viz-agg">Aggregation</label>
+                    <select class="select" id="viz-agg">
+                      <option value="mean">Mean</option>
+                      <option value="sum">Sum</option>
+                      <option value="median">Median</option>
+                      <option value="min">Min</option>
+                      <option value="max">Max</option>
+                      <option value="count">Count</option>
+                    </select>
+                  </div>
+                  <div class="field" id="viz-bins-wrap" hidden>
+                    <label class="field__label" for="viz-bins">Histogram bins</label>
+                    <input class="input" type="number" id="viz-bins" value="30" min="5" max="100" step="5">
+                  </div>
+                  <div class="field">
+                    <label class="field__label" for="viz-title">Custom chart title</label>
+                    <input class="input" type="text" id="viz-title" placeholder="Auto title">
+                  </div>
+                </div>
+
+                <div id="viz-heatmap-cols-wrap" hidden>
+                  <p class="field__label">Select numeric features for correlation heatmap</p>
+                  <div class="col-checklist" id="viz-heatmap-checklist"></div>
+                </div>
+              </form>
+            </div>
+
+            <div class="panel-section">
+              <div class="chart-stage">
+                <div class="plotly-mount" id="viz-plotly-mount"></div>
+              </div>
+
+              <div class="kpi-strip" id="viz-scope-strip" hidden>
+                <div class="kpi-cell">
+                  <span class="kpi-cell__label">Chart type</span>
+                  <span class="kpi-cell__value" id="viz-kpi-type">N/A</span>
+                </div>
+                <div class="kpi-cell">
+                  <span class="kpi-cell__label">Plotted records</span>
+                  <span class="kpi-cell__value" id="viz-kpi-records">0</span>
+                </div>
+                <div class="kpi-cell">
+                  <span class="kpi-cell__label" id="viz-kpi-metric-label">Primary metric</span>
+                  <span class="kpi-cell__value" id="viz-kpi-metric-val">N/A</span>
+                </div>
+                <div class="kpi-cell">
+                  <span class="kpi-cell__label">Excluded (NaN) rows</span>
+                  <span class="kpi-cell__value" id="viz-kpi-nan">0</span>
+                </div>
+                <div class="kpi-cell">
+                  <span class="kpi-cell__label">Export</span>
+                  <button type="button" class="btn btn--card btn--sm" id="btn-viz-html">Download HTML</button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- TAB 3: ASK YOUR DATA -->
+          <section id="panel-ask" role="tabpanel" aria-labelledby="tab-ask" hidden>
+            <div class="panel-section__head ask-head">
+              <div>
+                <h1>Ask your data</h1>
+                <p class="panel-section__sub">Query the active dataset in natural language or execute safe pandas and Plotly code inside the AST sandbox.</p>
+              </div>
+              <div class="toolbar">
+                <div class="seg-row" role="group" aria-label="Query mode">
+                  <button type="button" class="seg-btn" id="btn-mode-nl" aria-pressed="true">Natural language</button>
+                  <button type="button" class="seg-btn" id="btn-mode-code" aria-pressed="false">Python sandbox</button>
+                </div>
+                <button type="button" class="btn btn--quiet btn--sm" id="btn-clear-chat">Clear history</button>
+              </div>
+            </div>
+
+            <div class="ask-layout">
+              <div class="panel-section">
+                <div class="chat-stream" id="chat-stream"></div>
+
+                <form class="well" id="form-ask">
+                  <div class="field" id="ask-nl-wrap">
+                    <label class="field__label" for="ask-prompt-input">Ask a question about the active dataset</label>
+                    <textarea class="textarea" id="ask-prompt-input" placeholder="For example: What are the top 5 categories by mean value, and show a bar chart?"></textarea>
+                  </div>
+                  <div class="field" id="ask-code-wrap" hidden>
+                    <label class="field__label" for="ask-code-input">Python code (df is preloaded; assign result_df, fig, or result)</label>
+                    <textarea class="textarea textarea--code" id="ask-code-input" placeholder="result_df = df.describe().T.reset_index()"></textarea>
+                  </div>
+                  <div class="toolbar">
+                    <button type="submit" class="btn btn--ink" id="btn-ask-submit">Run query</button>
+                    <span class="panel-section__sub" id="ask-provider-hint"></span>
+                  </div>
+                </form>
+              </div>
+
+              <aside class="context-drawer" aria-label="Dataset context and starter prompts">
+                <h2 class="drawer-heading">Quick prompts</h2>
+                <div class="starter-list" id="ask-starters"></div>
+                <details class="alerts-details" open>
+                  <summary><span>Active schema snapshot</span></summary>
+                  <pre class="code-block" id="ask-schema-preview">Load a dataset to view schema context.</pre>
+                </details>
+              </aside>
+            </div>
+          </section>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <!-- Dataset Loader / Switcher Dialog -->
+  <dialog class="modal-dialog" id="dataset-dialog" aria-labelledby="dialog-title">
+    <div class="modal-dialog__head">
+      <h2 id="dialog-title">Load or switch dataset</h2>
+      <button type="button" class="btn btn--quiet btn--sm" id="btn-close-dialog">Close</button>
+    </div>
+    <div class="modal-dialog__body">
+      <label class="dropzone" id="modal-dropzone" for="modal-file-input">
+        <input type="file" id="modal-file-input" accept=".csv,.xlsx,.xls,.json,.parquet,.feather,.db,.sqlite,.sqlite3">
+        <span class="dropzone__title">Upload a new dataset file</span>
+        <span class="dropzone__hint">CSV, Excel (.xlsx, .xls), JSON, Parquet, Feather, or SQLite (.db, .sqlite)</span>
+      </label>
+
+      <div id="sqlite-table-picker" class="well" hidden>
+        <h3>Select SQLite table</h3>
+        <div class="toolbar">
+          <div class="field field--grow">
+            <label class="field__label" for="sqlite-table-select">Database table</label>
+            <select class="select" id="sqlite-table-select"></select>
+          </div>
+          <button type="button" class="btn btn--ink" id="btn-confirm-sqlite-table">Load table</button>
+        </div>
+      </div>
+
+      <div>
+        <h3>Sample datasets</h3>
+        <ul class="source-list" id="modal-sample-list"></ul>
+      </div>
+
+      <div id="modal-workspace-wrap" hidden>
+        <h3>Uploaded &amp; processed workspace files</h3>
+        <ul class="source-list" id="modal-workspace-list"></ul>
+      </div>
+    </div>
+  </dialog>
+</body>
+</html>
