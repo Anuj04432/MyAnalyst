@@ -39,6 +39,7 @@ from agent.prompts import (
     format_dataset_context,
     parse_agent_response,
 )
+from agent.rag.documents import load_documents_from_source
 from agent.tools import execute_code
 from analysis.correlations import (
     calculate_correlation_matrix,
@@ -129,6 +130,8 @@ def _get_workspace(request: Request) -> tuple[str, Dict[str, Any], bool]:
             "df": None,
             "original_df": None,
             "filename": None,
+            "source_path": None,
+            "table_name": None,
             "undo_stack": [],
         }
     return ws_id, _WORKSPACES[ws_id], is_new
@@ -381,6 +384,8 @@ async def select_dataset_api(request: Request) -> Response:
         ws["df"] = df
         ws["original_df"] = df.copy(deep=True)
         ws["filename"] = filename
+        ws["source_path"] = path
+        ws["table_name"] = table_name
         ws["undo_stack"] = []
         return _with_ws_cookie(JSONResponse({"active": _active_summary(ws)}), ws_id, is_new)
     except ValueError as exc:
@@ -410,12 +415,14 @@ async def upload_dataset_api(request: Request) -> Response:
     adapter = _UploadedFileAdapter(filename, raw_bytes)
 
     try:
-        save_history(adapter)
+        saved_path = save_history(adapter)
         adapter.seek(0)
         df = dataset_format(adapter, filename=filename, table_name=table_name or None)
         ws["df"] = df
         ws["original_df"] = df.copy(deep=True)
         ws["filename"] = filename
+        ws["source_path"] = saved_path
+        ws["table_name"] = table_name or None
         ws["undo_stack"] = []
         return _with_ws_cookie(JSONResponse({"active": _active_summary(ws)}), ws_id, is_new)
     except ValueError as exc:
@@ -435,6 +442,8 @@ async def unload_dataset_api(request: Request) -> Response:
     ws["df"] = None
     ws["original_df"] = None
     ws["filename"] = None
+    ws["source_path"] = None
+    ws["table_name"] = None
     ws["undo_stack"] = []
     return _with_ws_cookie(JSONResponse({"active": _active_summary(ws)}), ws_id, is_new)
 
@@ -1100,6 +1109,65 @@ async def agent_run_api(request: Request) -> Response:
     return _with_ws_cookie(JSONResponse(payload), ws_id, is_new)
 
 
+def get_workspace_documents(ws: Dict[str, Any], max_rows: Optional[int] = 500) -> List[Any]:
+    """
+    Loads LangChain Documents for whatever dataset or file is currently active
+    in the Web UI workspace (CSV, Excel, SQLite, or cleaned in-memory DataFrame).
+    """
+    df = _require_df(ws)
+    if df is None:
+        return []
+    return load_documents_from_source(
+        source=ws.get("source_path"),
+        df=df,
+        source_name=ws.get("filename") or "active_dataset",
+        table_name=ws.get("table_name"),
+        max_rows=max_rows,
+        is_modified=bool(ws.get("undo_stack")),
+    )
+
+
+async def rag_documents_api(request: Request) -> Response:
+    """Returns RAG Documents loaded from the currently active web workspace dataset."""
+    ws_id, ws, is_new = _get_workspace(request)
+    df = _require_df(ws)
+    if df is None:
+        return JSONResponse({"error": "No active dataset loaded."}, status_code=400)
+
+    try:
+        max_rows = int(request.query_params.get("max_rows", "500"))
+    except ValueError:
+        max_rows = 500
+    try:
+        limit = max(1, min(50, int(request.query_params.get("limit", "10"))))
+    except ValueError:
+        limit = 10
+
+    try:
+        docs = get_workspace_documents(ws, max_rows=max_rows)
+        schema_count = sum(1 for d in docs if d.metadata.get("doc_kind") == "schema")
+        row_count = sum(1 for d in docs if d.metadata.get("doc_kind") == "row")
+        sample_docs = [
+            {
+                "page_content": d.page_content,
+                "metadata": _json_safe(d.metadata),
+            }
+            for d in docs[:limit]
+        ]
+        payload = {
+            "filename": ws.get("filename"),
+            "source_path": str(ws["source_path"]) if ws.get("source_path") else None,
+            "is_modified": bool(ws.get("undo_stack")),
+            "total_documents": len(docs),
+            "schema_documents": schema_count,
+            "row_documents": row_count,
+            "sample_documents": sample_docs,
+        }
+        return _with_ws_cookie(JSONResponse(payload), ws_id, is_new)
+    except Exception as exc:
+        return JSONResponse({"error": f"Failed to load RAG documents: {exc}"}, status_code=400)
+
+
 routes = [
     Route("/", index_page, methods=["GET"]),
     Route("/vendor/plotly.min.js", vendor_plotly_js, methods=["GET"]),
@@ -1125,6 +1193,7 @@ routes = [
     Route("/api/viz/export_html", viz_export_html_api, methods=["POST"]),
     Route("/api/agent/context", agent_context_api, methods=["GET"]),
     Route("/api/agent/run", agent_run_api, methods=["POST"]),
+    Route("/api/rag/documents", rag_documents_api, methods=["GET"]),
     Mount("/static", app=StaticFiles(directory=str(STATIC_DIR)), name="static"),
 ]
 
