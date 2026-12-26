@@ -270,6 +270,140 @@ ACTION PLAN FOR NEXT STEP: STEP 6.3 ('agent/orchestrator.py' - AGENT REASONING L
 2. 'tests/test_orchestrator.py': Unit and mock tests for successful turns, self-repair retry loops, max retry exhaustion, and conversational context retention.
 ================================================================================
 
+================================================================================
+PART 7: DIFFERENTIATION ROADMAP (BEATING CODING TOOLS & GENERIC AI CHAT) [PLANNED]
+================================================================================
+Goal: Differentiate MyAnalyst as a deterministic, visual, zero-token-replay
+data workbench that structurally outperforms chat-only coding agents (Cursor,
+Copilot, Claude Code, etc.) for real-world data analysis workflows.
+
+Core Positioning:
+- Do NOT compete on raw "write any Python script" chat.
+- Win on: visual before/after verification, human-in-the-loop guardrails,
+  zero-token reproducible playbooks, anti-hallucination quality gates, and
+  shareable executive reports.
+
+--------------------------------------------------------------------------------
+STEP 7.1: VISUAL CLEANING TIMELINE & HEALTH SCORE DIFF [PRIORITY 1]
+--------------------------------------------------------------------------------
+Objective: Upgrade the undo stack in 'web_app.py' into an inspectable step
+timeline where users visually verify every data mutation before trusting it.
+Tasks:
+1. Track structured step metadata on each cleaning action in 'web_app.py'
+   (step id, action type, column(s), strategy/params, timestamp, health score
+   before/after, row/col counts delta).
+2. Add API endpoint(s) (e.g., GET /api/datasets/timeline,
+   GET /api/datasets/diff?from=<idx>&to=<idx>) returning:
+   - Shape delta, null delta, duplicate delta, outlier delta.
+   - Health score delta (e.g., 68 D -> 92 A) via 'analysis/profiling.py'.
+   - Distribution comparison data for affected numeric columns.
+3. Render an interactive step timeline & before/after diff panel in
+   'web/templates/index.html' and 'web/static/app.js'.
+4. Tests: Add unit/integration tests for timeline metadata & diff endpoint.
+
+--------------------------------------------------------------------------------
+STEP 7.2: REUSABLE PLAYBOOKS (SAVE & REPLAY WITH ZERO LLM TOKENS) [PRIORITY 2]
+--------------------------------------------------------------------------------
+Objective: Let users save a completed session (cleaning steps + charts +
+checks) as a JSON Playbook and replay it on new files deterministically in
+seconds with zero LLM calls.
+Tasks:
+1. Create 'utils/playbook.py':
+   - Schema for Playbook (name, version, created_at, cleaning_steps[],
+     chart_configs[], drift_thresholds).
+   - apply_playbook(df, playbook): Executes each cleaning step via existing
+     'analysis/' modules and returns cleaned df + execution log + skipped steps.
+   - detect_schema_drift(df, baseline_schema): Flags missing columns, dtype
+     changes, and sudden null-rate spikes.
+   - export_playbook_python(playbook): Generates a clean standalone Python
+     script reproducing the exact pipeline.
+2. Add Web UI endpoints:
+   - POST /api/playbooks/save
+   - GET  /api/playbooks/list
+   - POST /api/playbooks/run
+   - GET  /api/playbooks/export_py
+3. Add UI controls in 'web/' to save, re-run on upload, and export playbooks.
+4. Tests: 'tests/test_playbook.py' covering save, replay, drift detection,
+   missing-column handling, and Python script export.
+
+--------------------------------------------------------------------------------
+STEP 7.3: PINBOARD & ONE-CLICK STANDALONE HTML EXECUTIVE REPORT [PRIORITY 3]
+--------------------------------------------------------------------------------
+Objective: Turn scattered charts, KPIs, and AI findings into a single
+shareable, interactive HTML report any stakeholder can open in a browser.
+Tasks:
+1. Create 'utils/report_builder.py':
+   - Accepts dataset metadata, health audit, cleaning timeline, pinned Plotly
+     figures, and pinned AI insights/summaries.
+   - Renders a self-contained HTML report with embedded Plotly charts,
+     executive summary, data quality score card, and audit trail.
+2. Add Pinboard state in 'web_app.py' workspaces:
+   - POST /api/report/pin (add KPI / chart / AI turn)
+   - GET  /api/report/items (list/reorder pinned items)
+   - DELETE /api/report/pin/{id}
+   - GET  /api/report/export_html (download standalone report)
+3. Add "Pin to Report" button on charts, KPI summary, and AI responses in 'web/'.
+4. Tests: 'tests/test_report_builder.py' verifying valid self-contained HTML
+   generation with empty, partial, and full pinned content.
+
+--------------------------------------------------------------------------------
+STEP 7.4: DATA QUALITY GATE & TRUST BADGES FOR AI ANSWERS [PRIORITY 4]
+--------------------------------------------------------------------------------
+Objective: Prevent silent misleading answers by automatically grounding the
+LLM with data-quality caveats from 'analysis/' and showing provenance badges.
+Tasks:
+1. Create a quality caveat helper (e.g., in 'agent/prompts.py' or
+   'analysis/profiling.py'):
+   - Inspects referenced columns for missingness %, outliers, skewness,
+     zero-variance, multicollinearity, and small sample sizes.
+   - Computes a Trust Level: High / Medium / Low + short human-readable caveats.
+2. Inject caveats into 'build_analyst_prompt()' so the LLM explicitly warns
+   the user when data quality affects a conclusion.
+3. Return trust_level, caveats[], row_count_used, and executed_code in
+   /api/agent/run responses and render a Trust Badge card in 'web/' (and
+   'components/chat_interface.py').
+4. Tests: Extend 'tests/test_prompts.py' and 'tests/test_web_app.py'.
+
+--------------------------------------------------------------------------------
+STEP 7.5: FINISH MULTI-SOURCE RAG PIPELINE (BUSINESS CONTEXT) [PRIORITY 5]
+--------------------------------------------------------------------------------
+Objective: Complete the remaining RAG modules so users can attach PDF/Markdown
+business glossaries, data dictionaries, or SLA docs alongside their dataset.
+Tasks:
+1. Implement 'agent/rag/document_splitter.py': Chunking preserving schema vs.
+   row vs. policy/glossary metadata.
+2. Implement 'agent/rag/embeddings.py': Embedding wrapper (configurable local
+   or API provider).
+3. Implement 'agent/rag/retriever.py': Semantic/hybrid retrieval over dataset
+   schema + attached business context docs.
+4. Wire retriever into 'agent/prompts.py' / /api/agent/run and add a "Context
+   Docs" drawer in the Web UI.
+5. Tests: Add unit & integration tests for splitting, retrieval, and grounded
+   answering.
+
+--------------------------------------------------------------------------------
+STEP 7.6: ANALYST AUTOPILOT & VISUAL JOIN BUILDER [LATER / HIGH IMPACT]
+--------------------------------------------------------------------------------
+1. Analyst Autopilot:
+   - Auto-scan loaded dataset and present an "Executive First-60s Brief"
+     (Health Score, top 3 issues, 5 clickable tailored starter questions).
+   - Propose fixes as preview -> approve -> commit cards instead of blind
+     auto-cleaning.
+2. Visual Multi-Table Join Builder:
+   - Upload two tables (e.g., orders.csv + customers.csv), auto-detect join
+     keys, preview matched vs. unmatched row counts, and warn on fan-out
+     duplicates before committing the merged DataFrame.
+
+--------------------------------------------------------------------------------
+RECOMMENDED STARTING POINT WHEN YOU RESUME
+--------------------------------------------------------------------------------
+Start with STEP 7.1 (Visual Cleaning Timeline & Health Score Diff):
+- Smallest diff against the existing codebase.
+- Immediately showcases value in 'web_app.py' + 'analysis/profiling.py'.
+- Produces the structured step log that STEP 7.2 (Playbooks) and STEP 7.3
+  (Executive Report) both build directly on top of.
+================================================================================
+
 
 
 
