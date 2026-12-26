@@ -175,6 +175,7 @@
               <button type="button" class="subtab" role="tab" id="subtab-missing" aria-controls="subpanel-missing" aria-selected="false" data-subtab="missing" tabindex="-1">Missing &amp; duplicates</button>
               <button type="button" class="subtab" role="tab" id="subpanel-dist" aria-controls="subpanel-dist" aria-selected="false" data-subtab="dist" tabindex="-1">Distributions &amp; outliers</button>
               <button type="button" class="subtab" role="tab" id="subpanel-corr" aria-controls="subpanel-corr" aria-selected="false" data-subtab="corr" tabindex="-1">Correlations</button>
+              <button type="button" class="subtab" role="tab" id="subtab-timeline" aria-controls="subpanel-timeline" aria-selected="false" data-subtab="timeline" tabindex="-1">Audit timeline</button>
               <button type="button" class="subtab" role="tab" id="subpanel-export" aria-controls="subpanel-export" aria-selected="false" data-subtab="export" tabindex="-1">Export</button>
             </div>
 
@@ -487,6 +488,75 @@
                     <button type="button" class="btn btn--card" id="btn-export-save">Save to workspace</button>
                   </div>
                 </form>
+              </div>
+            </div>
+
+            <!-- Sub-tab F: Audit Timeline & Diff -->
+            <div id="subpanel-timeline" role="tabpanel" aria-labelledby="subtab-timeline" hidden>
+              <div class="panel-section">
+                <div class="panel-section__head">
+                  <div>
+                    <h2>Cleaning timeline &amp; health score diff</h2>
+                    <p class="panel-section__sub" id="timeline-summary-text">Every data transformation is tracked with before/after quality metrics.</p>
+                  </div>
+                  <div class="toolbar">
+                    <button type="button" class="btn btn--card btn--sm" id="btn-refresh-timeline">Refresh</button>
+                  </div>
+                </div>
+
+                <div class="kpi-strip timeline-kpis" id="timeline-kpi-strip" aria-label="Before and after diff metrics">
+                  <div class="kpi-cell">
+                    <span class="kpi-cell__label">Health score</span>
+                    <span class="kpi-cell__value" id="tl-health-delta">—</span>
+                    <span class="kpi-cell__sub" id="tl-health-grades">Original → Current</span>
+                  </div>
+                  <div class="kpi-cell">
+                    <span class="kpi-cell__label">Row delta</span>
+                    <span class="kpi-cell__value" id="tl-rows-delta">0</span>
+                    <span class="kpi-cell__sub" id="tl-rows-sub">0 → 0</span>
+                  </div>
+                  <div class="kpi-cell">
+                    <span class="kpi-cell__label">Missing cells delta</span>
+                    <span class="kpi-cell__value" id="tl-missing-delta">0</span>
+                    <span class="kpi-cell__sub" id="tl-missing-sub">0 → 0</span>
+                  </div>
+                  <div class="kpi-cell">
+                    <span class="kpi-cell__label">Duplicate rows delta</span>
+                    <span class="kpi-cell__value" id="tl-dup-delta">0</span>
+                    <span class="kpi-cell__sub" id="tl-dup-sub">0 → 0</span>
+                  </div>
+                </div>
+
+                <ol class="timeline-list" id="timeline-steps-list"></ol>
+              </div>
+
+              <div class="panel-section">
+                <div class="panel-section__head">
+                  <div>
+                    <h3>Compare snapshots</h3>
+                    <p class="panel-section__sub">Inspect numeric summary shifts and distribution changes between any two steps.</p>
+                  </div>
+                  <div class="toolbar">
+                    <div class="field">
+                      <label class="field__label" for="diff-from-select">From step</label>
+                      <select class="select" id="diff-from-select"></select>
+                    </div>
+                    <div class="field">
+                      <label class="field__label" for="diff-to-select">To step</label>
+                      <select class="select" id="diff-to-select"></select>
+                    </div>
+                    <div class="field">
+                      <label class="field__label" for="diff-col-select">Column chart</label>
+                      <select class="select" id="diff-col-select"></select>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="chart-stage" id="diff-chart-stage" hidden>
+                  <div class="plotly-mount" id="diff-dist-mount"></div>
+                </div>
+
+                <div class="table-wrap" id="diff-columns-table-wrap"></div>
               </div>
             </div>
           </section>
