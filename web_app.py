@@ -9,6 +9,7 @@ and sandboxed code execution to the existing untouched backend modules.
 from __future__ import annotations
 
 import ast
+from datetime import datetime, timezone
 import io
 import json
 import math
@@ -133,6 +134,8 @@ def _get_workspace(request: Request) -> tuple[str, Dict[str, Any], bool]:
             "source_path": None,
             "table_name": None,
             "undo_stack": [],
+            "timeline": [],
+            "snapshots": [],
         }
     return ws_id, _WORKSPACES[ws_id], is_new
 
@@ -205,6 +208,7 @@ def _active_summary(ws: Dict[str, Any]) -> Dict[str, Any]:
             "memory": "0 B",
             "can_undo": False,
             "can_reset": False,
+            "timeline_steps": 0,
         }
     try:
         mem_bytes = int(df.memory_usage(deep=True).sum())
@@ -218,18 +222,113 @@ def _active_summary(ws: Dict[str, Any]) -> Dict[str, Any]:
         "memory": format_bytes(mem_bytes),
         "can_undo": len(ws.get("undo_stack", [])) > 0,
         "can_reset": ws.get("original_df") is not None and len(ws.get("undo_stack", [])) > 0,
+        "timeline_steps": len(ws.get("timeline", [])),
     }
 
 
-def _push_undo_and_update(ws: Dict[str, Any], new_df: pd.DataFrame) -> None:
-    """Stores a snapshot on the undo stack before updating the active DataFrame."""
+def _compute_snapshot_metrics(df: pd.DataFrame) -> Dict[str, Any]:
+    """Computes compact, deterministic hygiene metrics for a dataset snapshot."""
+    try:
+        health = calculate_health_score(df)
+        score = float(health.get("score", 0.0))
+        grade = str(health.get("grade", "F"))
+        deductions = _json_safe(health.get("deductions", {}))
+    except Exception:
+        score = 0.0
+        grade = "F"
+        deductions = {}
+
+    missing_cells = int(df.isna().sum().sum()) if not df.empty else 0
+    try:
+        dup_rows = int(df.duplicated().sum()) if not df.empty else 0
+    except Exception:
+        dup_rows = 0
+
+    return {
+        "rows": int(len(df)),
+        "cols": int(df.shape[1]),
+        "missing_cells": missing_cells,
+        "duplicates": dup_rows,
+        "health_score": round(score, 1),
+        "health_grade": grade,
+        "deductions": deductions,
+    }
+
+
+def _init_timeline(ws: Dict[str, Any], df: pd.DataFrame, filename: str) -> None:
+    """Resets undo stack, snapshots, and timeline for a newly loaded or reset dataset."""
+    ws["undo_stack"] = []
+    ws["snapshots"] = [df.copy(deep=True)]
+    metrics = _compute_snapshot_metrics(df)
+    ws["timeline"] = [
+        {
+            "index": 0,
+            "action": "load",
+            "label": f"Loaded original dataset '{filename}'.",
+            "params": {},
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "prev_health_score": None,
+            "prev_health_grade": None,
+            "health_delta": 0.0,
+            **metrics,
+        }
+    ]
+
+
+def _push_undo_and_update(
+    ws: Dict[str, Any],
+    new_df: pd.DataFrame,
+    action: str = "clean",
+    label: str = "Cleaned dataset",
+    params: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Stores a snapshot on the undo stack and appends a structured timeline entry."""
     prev_df = ws.get("df")
+    prev_metrics = _compute_snapshot_metrics(prev_df) if isinstance(prev_df, pd.DataFrame) else None
+
     if isinstance(prev_df, pd.DataFrame):
         stack = ws.setdefault("undo_stack", [])
         stack.append(prev_df.copy(deep=True))
         if len(stack) > MAX_UNDO_STEPS:
             stack.pop(0)
+
     ws["df"] = new_df
+
+    timeline = ws.setdefault("timeline", [])
+    snapshots = ws.setdefault("snapshots", [])
+    if not timeline and isinstance(prev_df, pd.DataFrame):
+        _init_timeline(ws, prev_df, ws.get("filename") or "dataset")
+        timeline = ws["timeline"]
+        snapshots = ws["snapshots"]
+        ws["undo_stack"].append(prev_df.copy(deep=True))
+
+    next_metrics = _compute_snapshot_metrics(new_df)
+    prev_score = prev_metrics["health_score"] if prev_metrics else next_metrics["health_score"]
+    prev_grade = prev_metrics["health_grade"] if prev_metrics else next_metrics["health_grade"]
+    health_delta = round(next_metrics["health_score"] - prev_score, 1)
+
+    next_index = len(timeline)
+    snapshots.append(new_df.copy(deep=True))
+    timeline.append(
+        {
+            "index": next_index,
+            "action": action,
+            "label": label,
+            "params": _json_safe(params or {}),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "prev_health_score": prev_score,
+            "prev_health_grade": prev_grade,
+            "health_delta": health_delta,
+            **next_metrics,
+        }
+    )
+
+    max_entries = MAX_UNDO_STEPS + 1
+    if len(timeline) > max_entries:
+        timeline.pop(1)
+        snapshots.pop(1)
+        for idx, entry in enumerate(timeline):
+            entry["index"] = idx
 
 
 def _parse_sqlite_tables_error(err_msg: str) -> Optional[List[str]]:
@@ -386,7 +485,7 @@ async def select_dataset_api(request: Request) -> Response:
         ws["filename"] = filename
         ws["source_path"] = path
         ws["table_name"] = table_name
-        ws["undo_stack"] = []
+        _init_timeline(ws, df, filename)
         return _with_ws_cookie(JSONResponse({"active": _active_summary(ws)}), ws_id, is_new)
     except ValueError as exc:
         tables = _parse_sqlite_tables_error(str(exc))
@@ -423,7 +522,7 @@ async def upload_dataset_api(request: Request) -> Response:
         ws["filename"] = filename
         ws["source_path"] = saved_path
         ws["table_name"] = table_name or None
-        ws["undo_stack"] = []
+        _init_timeline(ws, df, filename)
         return _with_ws_cookie(JSONResponse({"active": _active_summary(ws)}), ws_id, is_new)
     except ValueError as exc:
         tables = _parse_sqlite_tables_error(str(exc))
@@ -445,6 +544,8 @@ async def unload_dataset_api(request: Request) -> Response:
     ws["source_path"] = None
     ws["table_name"] = None
     ws["undo_stack"] = []
+    ws["timeline"] = []
+    ws["snapshots"] = []
     return _with_ws_cookie(JSONResponse({"active": _active_summary(ws)}), ws_id, is_new)
 
 
@@ -454,6 +555,12 @@ async def undo_dataset_api(request: Request) -> Response:
     if not stack:
         return JSONResponse({"error": "Nothing to undo."}, status_code=400)
     ws["df"] = stack.pop()
+    timeline = ws.get("timeline", [])
+    snapshots = ws.get("snapshots", [])
+    if len(timeline) > 1:
+        timeline.pop()
+    if len(snapshots) > 1:
+        snapshots.pop()
     return _with_ws_cookie(JSONResponse({"active": _active_summary(ws)}), ws_id, is_new)
 
 
@@ -462,8 +569,9 @@ async def reset_dataset_api(request: Request) -> Response:
     orig = ws.get("original_df")
     if orig is None:
         return JSONResponse({"error": "No original dataset snapshot available."}, status_code=400)
-    ws["df"] = orig.copy(deep=True)
-    ws["undo_stack"] = []
+    restored = orig.copy(deep=True)
+    ws["df"] = restored
+    _init_timeline(ws, restored, ws.get("filename") or "dataset")
     return _with_ws_cookie(JSONResponse({"active": _active_summary(ws)}), ws_id, is_new)
 
 
@@ -757,7 +865,13 @@ async def eda_impute_api(request: Request) -> Response:
     else:
         return JSONResponse({"error": f"Unsupported scope '{scope}'."}, status_code=400)
 
-    _push_undo_and_update(ws, clean_df)
+    _push_undo_and_update(
+        ws,
+        clean_df,
+        action="impute",
+        label=msg,
+        params={"scope": scope, "column": column, "strategy": strategy, "custom_value": custom_value},
+    )
     return _with_ws_cookie(JSONResponse({"active": _active_summary(ws), "message": msg}), ws_id, is_new)
 
 
@@ -770,9 +884,16 @@ async def eda_deduplicate_api(request: Request) -> Response:
     body = await request.json()
     keep = str(body.get("keep") or "first")
     clean_df, removed = drop_duplicates_clean(df, keep=keep)
-    _push_undo_and_update(ws, clean_df)
+    msg = f"Removed {removed:,} duplicate row(s)."
+    _push_undo_and_update(
+        ws,
+        clean_df,
+        action="deduplicate",
+        label=msg,
+        params={"keep": keep, "removed": int(removed)},
+    )
     return _with_ws_cookie(
-        JSONResponse({"active": _active_summary(ws), "message": f"Removed {removed:,} duplicate row(s)."}),
+        JSONResponse({"active": _active_summary(ws), "message": msg}),
         ws_id,
         is_new,
     )
@@ -808,7 +929,13 @@ async def eda_outliers_clean_api(request: Request) -> Response:
     else:
         return JSONResponse({"error": f"Unsupported outlier action '{action}'."}, status_code=400)
 
-    _push_undo_and_update(ws, clean_df)
+    _push_undo_and_update(
+        ws,
+        clean_df,
+        action="outliers",
+        label=msg,
+        params={"action": action, "column": column, "factor": factor, "affected": int(count)},
+    )
     return _with_ws_cookie(JSONResponse({"active": _active_summary(ws), "message": msg}), ws_id, is_new)
 
 
@@ -1168,6 +1295,175 @@ async def rag_documents_api(request: Request) -> Response:
         return JSONResponse({"error": f"Failed to load RAG documents: {exc}"}, status_code=400)
 
 
+async def datasets_timeline_api(request: Request) -> Response:
+    """Returns the structured cleaning step timeline and current Health Score delta."""
+    ws_id, ws, is_new = _get_workspace(request)
+    df = _require_df(ws)
+    if df is None:
+        return JSONResponse({"error": "No active dataset loaded."}, status_code=400)
+
+    timeline = ws.get("timeline", [])
+    if not timeline:
+        _init_timeline(ws, df, ws.get("filename") or "dataset")
+        timeline = ws["timeline"]
+
+    first = timeline[0]
+    latest = timeline[-1]
+    payload = {
+        "filename": ws.get("filename"),
+        "total_steps": len(timeline),
+        "cleaning_steps": max(0, len(timeline) - 1),
+        "can_undo": len(ws.get("undo_stack", [])) > 0,
+        "can_reset": ws.get("original_df") is not None and len(ws.get("undo_stack", [])) > 0,
+        "overall_health_delta": round(latest["health_score"] - first["health_score"], 1),
+        "original_health_score": first["health_score"],
+        "original_health_grade": first["health_grade"],
+        "current_health_score": latest["health_score"],
+        "current_health_grade": latest["health_grade"],
+        "steps": _json_safe(timeline),
+    }
+    return _with_ws_cookie(JSONResponse(payload), ws_id, is_new)
+
+
+def _compute_numeric_column_diff(
+    before_df: pd.DataFrame,
+    after_df: pd.DataFrame,
+    column: Optional[str] = None,
+) -> tuple[List[Dict[str, Any]], Optional[str]]:
+    """Computes summary stat deltas for shared numeric columns."""
+    shared_cols = [
+        c for c in before_df.columns
+        if c in after_df.columns
+        and pd.api.types.is_numeric_dtype(before_df[c])
+        and pd.api.types.is_numeric_dtype(after_df[c])
+    ]
+    deltas: List[Dict[str, Any]] = []
+    chosen_col = column if (column and column in shared_cols) else None
+
+    for col in shared_cols:
+        s_before = before_df[col].dropna()
+        s_after = after_df[col].dropna()
+        mean_b = float(s_before.mean()) if len(s_before) else None
+        mean_a = float(s_after.mean()) if len(s_after) else None
+        med_b = float(s_before.median()) if len(s_before) else None
+        med_a = float(s_after.median()) if len(s_after) else None
+        std_b = float(s_before.std()) if len(s_before) > 1 else None
+        std_a = float(s_after.std()) if len(s_after) > 1 else None
+        null_b = int(before_df[col].isna().sum())
+        null_a = int(after_df[col].isna().sum())
+        changed = (
+            null_b != null_a
+            or (mean_b is not None and mean_a is not None and abs(mean_a - mean_b) > 1e-9)
+            or (std_b is not None and std_a is not None and abs(std_a - std_b) > 1e-9)
+            or len(s_before) != len(s_after)
+        )
+        deltas.append(
+            {
+                "column": str(col),
+                "changed": bool(changed),
+                "missing_before": null_b,
+                "missing_after": null_a,
+                "missing_delta": null_a - null_b,
+                "mean_before": round(mean_b, 4) if mean_b is not None else None,
+                "mean_after": round(mean_a, 4) if mean_a is not None else None,
+                "median_before": round(med_b, 4) if med_b is not None else None,
+                "median_after": round(med_a, 4) if med_a is not None else None,
+                "std_before": round(std_b, 4) if std_b is not None else None,
+                "std_after": round(std_a, 4) if std_a is not None else None,
+            }
+        )
+        if chosen_col is None and changed:
+            chosen_col = str(col)
+
+    if chosen_col is None and shared_cols:
+        chosen_col = str(shared_cols[0])
+    return deltas, chosen_col
+
+
+async def datasets_diff_api(request: Request) -> Response:
+    """Compares two timeline snapshots and returns hygiene, shape, and numeric distribution deltas."""
+    ws_id, ws, is_new = _get_workspace(request)
+    df = _require_df(ws)
+    if df is None:
+        return JSONResponse({"error": "No active dataset loaded."}, status_code=400)
+
+    timeline = ws.get("timeline", [])
+    snapshots = ws.get("snapshots", [])
+    if not timeline or not snapshots:
+        _init_timeline(ws, df, ws.get("filename") or "dataset")
+        timeline = ws["timeline"]
+        snapshots = ws["snapshots"]
+
+    n = len(snapshots)
+    try:
+        from_idx = int(request.query_params.get("from", "0"))
+    except ValueError:
+        from_idx = 0
+    try:
+        to_idx = int(request.query_params.get("to", "-1"))
+    except ValueError:
+        to_idx = -1
+
+    if from_idx < 0:
+        from_idx = n + from_idx
+    if to_idx < 0:
+        to_idx = n + to_idx
+
+    if not (0 <= from_idx < n) or not (0 <= to_idx < n):
+        return JSONResponse(
+            {"error": f"Invalid snapshot indices (valid range: 0..{n - 1})."},
+            status_code=400,
+        )
+
+    before_df = snapshots[from_idx]
+    after_df = snapshots[to_idx]
+    before_meta = _compute_snapshot_metrics(before_df)
+    after_meta = _compute_snapshot_metrics(after_df)
+
+    req_col = request.query_params.get("column") or None
+    column_deltas, chosen_col = _compute_numeric_column_diff(before_df, after_df, column=req_col)
+
+    distribution = None
+    if chosen_col and chosen_col in before_df.columns and chosen_col in after_df.columns:
+        b_vals = before_df[chosen_col].dropna().to_numpy(dtype=float)
+        a_vals = after_df[chosen_col].dropna().to_numpy(dtype=float)
+        combined = np.concatenate([b_vals, a_vals]) if (len(b_vals) + len(a_vals)) > 0 else np.array([])
+        if len(combined) > 0:
+            bins = 15
+            edges = np.linspace(float(combined.min()), float(combined.max()), bins + 1)
+            if edges[0] == edges[-1]:
+                edges = np.array([edges[0] - 0.5, edges[-1] + 0.5])
+            b_hist, _ = np.histogram(b_vals, bins=edges)
+            a_hist, _ = np.histogram(a_vals, bins=edges)
+            labels = [f"{round(float(edges[i]), 2)}–{round(float(edges[i + 1]), 2)}" for i in range(len(edges) - 1)]
+            distribution = {
+                "column": chosen_col,
+                "labels": labels,
+                "before_counts": [int(x) for x in b_hist],
+                "after_counts": [int(x) for x in a_hist],
+            }
+
+    payload = {
+        "from_index": from_idx,
+        "to_index": to_idx,
+        "from_label": timeline[from_idx]["label"],
+        "to_label": timeline[to_idx]["label"],
+        "before": _json_safe(before_meta),
+        "after": _json_safe(after_meta),
+        "delta": {
+            "rows": after_meta["rows"] - before_meta["rows"],
+            "cols": after_meta["cols"] - before_meta["cols"],
+            "missing_cells": after_meta["missing_cells"] - before_meta["missing_cells"],
+            "duplicates": after_meta["duplicates"] - before_meta["duplicates"],
+            "health_score": round(after_meta["health_score"] - before_meta["health_score"], 1),
+        },
+        "column_deltas": _json_safe(column_deltas),
+        "changed_columns_count": sum(1 for c in column_deltas if c["changed"]),
+        "distribution": _json_safe(distribution),
+    }
+    return _with_ws_cookie(JSONResponse(payload), ws_id, is_new)
+
+
 routes = [
     Route("/", index_page, methods=["GET"]),
     Route("/vendor/plotly.min.js", vendor_plotly_js, methods=["GET"]),
@@ -1177,6 +1473,8 @@ routes = [
     Route("/api/datasets/unload", unload_dataset_api, methods=["POST"]),
     Route("/api/datasets/undo", undo_dataset_api, methods=["POST"]),
     Route("/api/datasets/reset", reset_dataset_api, methods=["POST"]),
+    Route("/api/datasets/timeline", datasets_timeline_api, methods=["GET"]),
+    Route("/api/datasets/diff", datasets_diff_api, methods=["GET"]),
     Route("/api/eda/overview", eda_overview_api, methods=["GET"]),
     Route("/api/eda/preview", eda_preview_api, methods=["GET"]),
     Route("/api/eda/preview_csv", eda_preview_csv_api, methods=["GET"]),
