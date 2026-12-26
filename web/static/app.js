@@ -136,7 +136,7 @@
   }
 
   function setActiveSubtab(subtab) {
-    const valid = ['overview', 'missing', 'dist', 'corr', 'export'];
+    const valid = ['overview', 'missing', 'dist', 'corr', 'timeline', 'export'];
     const target = valid.includes(subtab) ? subtab : 'overview';
     state.activeSubtab = target;
 
@@ -151,8 +151,9 @@
       if (panel) panel.hidden = s !== target;
     });
 
-    if (target === 'corr' && state.activeDataset && state.activeDataset.loaded) {
-      loadCorrelations();
+    if (state.activeDataset && state.activeDataset.loaded) {
+      if (target === 'corr') loadCorrelations();
+      if (target === 'timeline') loadTimeline();
     }
   }
 
@@ -317,6 +318,9 @@
       await loadPreview();
       if (state.activeSubtab === 'corr') {
         await loadCorrelations();
+      }
+      if (state.activeSubtab === 'timeline') {
+        await loadTimeline();
       }
     } catch (err) {
       showStatus(err.message || 'Failed to compute EDA overview.', 'error');
@@ -1147,6 +1151,15 @@
       window.location.href = `/api/export/download?${params.toString()}`;
     });
 
+    const btnRefreshTl = $('btn-refresh-timeline');
+    if (btnRefreshTl) btnRefreshTl.addEventListener('click', () => loadTimeline());
+    const diffFrom = $('diff-from-select');
+    const diffTo = $('diff-to-select');
+    const diffCol = $('diff-col-select');
+    if (diffFrom) diffFrom.addEventListener('change', () => loadSnapshotDiff());
+    if (diffTo) diffTo.addEventListener('change', () => loadSnapshotDiff());
+    if (diffCol) diffCol.addEventListener('change', () => loadSnapshotDiff(true));
+
     $('btn-export-save').addEventListener('click', async () => {
       try {
         const res = await apiFetch('/api/export/save', {
@@ -1204,6 +1217,173 @@
       e.preventDefault();
       submitAskQuery();
     });
+  }
+
+  function formatSigned(n, suffix = '') {
+    const num = Number(n || 0);
+    const prefix = num > 0 ? '+' : '';
+    return `${prefix}${num.toLocaleString()}${suffix}`;
+  }
+
+  async function loadTimeline() {
+    if (!state.activeDataset || !state.activeDataset.loaded) return;
+    try {
+      const data = await apiFetch('/api/datasets/timeline');
+      const steps = data.steps || [];
+      const summaryEl = $('timeline-summary-text');
+      if (summaryEl) {
+        summaryEl.textContent = `${data.cleaning_steps} cleaning step(s) recorded for ${data.filename}.`;
+      }
+
+      const deltaVal = Number(data.overall_health_delta || 0);
+      const healthEl = $('tl-health-delta');
+      if (healthEl) {
+        healthEl.textContent = `${deltaVal > 0 ? '+' : ''}${deltaVal.toFixed(1)} pts`;
+        healthEl.classList.toggle('delta--good', deltaVal > 0);
+        healthEl.classList.toggle('delta--bad', deltaVal < 0);
+      }
+      const gradesEl = $('tl-health-grades');
+      if (gradesEl) {
+        gradesEl.textContent = `${data.original_health_score} (${data.original_health_grade}) → ${data.current_health_score} (${data.current_health_grade})`;
+      }
+
+      const listEl = $('timeline-steps-list');
+      if (listEl) {
+        listEl.innerHTML = steps
+          .map((step) => {
+            const d = Number(step.health_delta || 0);
+            const badgeClass =
+              d > 0 ? 'badge badge--good' : d < 0 ? 'badge badge--bad' : 'badge';
+            const deltaText =
+              step.index === 0 ? 'Baseline' : `${d > 0 ? '+' : ''}${d.toFixed(1)} pts`;
+            const ts = step.timestamp ? new Date(step.timestamp).toLocaleTimeString() : '';
+            return `
+              <li class="timeline-step">
+                <div class="timeline-step__marker">${escapeHtml(step.index)}</div>
+                <div class="timeline-step__body">
+                  <div class="timeline-step__top">
+                    <span class="timeline-step__title">${escapeHtml(step.label)}</span>
+                    <span class="${badgeClass}">${escapeHtml(deltaText)}</span>
+                  </div>
+                  <div class="timeline-step__meta">
+                    <span>Action: ${escapeHtml(step.action)}</span>
+                    <span>Shape: ${formatInt(step.rows)} × ${escapeHtml(step.cols)}</span>
+                    <span>Missing: ${formatInt(step.missing_cells)}</span>
+                    <span>Duplicates: ${formatInt(step.duplicates)}</span>
+                    <span>Score: ${escapeHtml(step.health_score)} (${escapeHtml(step.health_grade)})</span>
+                    ${ts ? `<span>${escapeHtml(ts)}</span>` : ''}
+                  </div>
+                </div>
+              </li>`;
+          })
+          .join('');
+      }
+
+      const fromSel = $('diff-from-select');
+      const toSel = $('diff-to-select');
+      if (fromSel && toSel) {
+        const opts = steps
+          .map((s) => `<option value="${s.index}">Step ${s.index}: ${escapeHtml(s.action)} (${s.health_score} ${s.health_grade})</option>`)
+          .join('');
+        fromSel.innerHTML = opts;
+        toSel.innerHTML = opts;
+        fromSel.value = '0';
+        toSel.value = String(steps.length ? steps[steps.length - 1].index : 0);
+      }
+
+      await loadSnapshotDiff(false);
+    } catch (err) {
+      showStatus(err.message || 'Unable to load audit timeline.', 'error');
+    }
+  }
+
+  async function loadSnapshotDiff(keepColumn = false) {
+    if (!state.activeDataset || !state.activeDataset.loaded) return;
+    const fromSel = $('diff-from-select');
+    const toSel = $('diff-to-select');
+    const colSel = $('diff-col-select');
+    const fromIdx = fromSel ? fromSel.value || '0' : '0';
+    const toIdx = toSel ? toSel.value || '-1' : '-1';
+    const reqCol = keepColumn && colSel && colSel.value ? `&column=${encodeURIComponent(colSel.value)}` : '';
+
+    try {
+      const diff = await apiFetch(`/api/datasets/diff?from=${encodeURIComponent(fromIdx)}&to=${encodeURIComponent(toIdx)}${reqCol}`);
+      const b = diff.before;
+      const a = diff.after;
+      const d = diff.delta;
+
+      $('tl-rows-delta').textContent = formatSigned(d.rows);
+      $('tl-rows-sub').textContent = `${formatInt(b.rows)} → ${formatInt(a.rows)}`;
+      $('tl-missing-delta').textContent = formatSigned(d.missing_cells);
+      $('tl-missing-sub').textContent = `${formatInt(b.missing_cells)} → ${formatInt(a.missing_cells)}`;
+      $('tl-dup-delta').textContent = formatSigned(d.duplicates);
+      $('tl-dup-sub').textContent = `${formatInt(b.duplicates)} → ${formatInt(a.duplicates)}`;
+
+      const colDeltas = diff.column_deltas || [];
+      if (colSel) {
+        const currentVal = keepColumn ? colSel.value : (diff.distribution ? diff.distribution.column : '');
+        colSel.innerHTML = colDeltas
+          .map((c) => `<option value="${escapeHtml(c.column)}">${escapeHtml(c.column)}${c.changed ? ' (changed)' : ''}</option>`)
+          .join('');
+        if (currentVal && colDeltas.some((c) => c.column === currentVal)) {
+          colSel.value = currentVal;
+        }
+      }
+
+      const rows = colDeltas.map((c) => [
+        c.column,
+        c.changed ? 'Changed' : 'Unchanged',
+        `${c.missing_before} → ${c.missing_after}`,
+        `${c.mean_before ?? '—'} → ${c.mean_after ?? '—'}`,
+        `${c.median_before ?? '—'} → ${c.median_after ?? '—'}`,
+        `${c.std_before ?? '—'} → ${c.std_after ?? '—'}`,
+      ]);
+      renderTable(
+        $('diff-columns-table-wrap'),
+        ['Column', 'Status', 'Missing (B → A)', 'Mean (B → A)', 'Median (B → A)', 'Std (B → A)'],
+        rows,
+        'No shared numeric columns to compare.'
+      );
+
+      const stage = $('diff-chart-stage');
+      const mount = $('diff-dist-mount');
+      if (diff.distribution && window.Plotly && stage && mount) {
+        stage.hidden = false;
+        const dist = diff.distribution;
+        window.Plotly.react(
+          mount,
+          [
+            {
+              x: dist.labels,
+              y: dist.before_counts,
+              name: `Before (Step ${diff.from_index})`,
+              type: 'bar',
+              opacity: 0.65,
+            },
+            {
+              x: dist.labels,
+              y: dist.after_counts,
+              name: `After (Step ${diff.to_index})`,
+              type: 'bar',
+              opacity: 0.65,
+            },
+          ],
+          {
+            barmode: 'overlay',
+            title: `Distribution shift: ${dist.column}`,
+            margin: { l: 45, r: 24, t: 48, b: 64 },
+            paper_bgcolor: 'transparent',
+            plot_bgcolor: 'transparent',
+            legend: { orientation: 'h', y: 1.12 },
+          },
+          { responsive: true, displaylogo: false }
+        );
+      } else if (stage) {
+        stage.hidden = true;
+      }
+    } catch (err) {
+      showStatus(err.message || 'Unable to compute snapshot diff.', 'error');
+    }
   }
 
   async function init() {
