@@ -341,3 +341,93 @@ def test_upload_correlations_and_nl_self_repair(tmp_path, monkeypatch):
     assert nl["success"] is True
     assert nl["result"] == 25.0
     assert "Mean of y is 25.0" in nl["summary"]
+
+
+def test_timeline_and_snapshot_diff_endpoints():
+    """Cleaning timeline tracks actions, health score deltas, undo, and reset."""
+    csv_bytes = (
+        b"name,score,city\n"
+        b"alice,10,NYC\n"
+        b"bob,,LA\n"
+        b"alice,10,NYC\n"
+        b"carol,30,SF\n"
+    )
+    boundary = "----MyAnalystTimelineTest"
+    multipart_body = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="file"; filename="timeline_test.csv"\r\n'
+        f"Content-Type: text/csv\r\n\r\n"
+    ).encode("utf-8") + csv_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+
+    status, headers, up_body = _asgi_call(
+        "POST",
+        "/api/datasets/upload",
+        raw_body=multipart_body,
+        headers={"content-type": f"multipart/form-data; boundary={boundary}"},
+    )
+    assert status == 200
+    cookies = _extract_ws_cookie(headers)
+    assert json.loads(up_body)["active"]["timeline_steps"] == 1
+
+    # Step 1: auto impute
+    status, _, _ = _asgi_call(
+        "POST",
+        "/api/eda/clean/impute",
+        json_body={"scope": "auto"},
+        cookies=cookies,
+    )
+    assert status == 200
+
+    # Step 2: deduplicate
+    status, _, _ = _asgi_call(
+        "POST",
+        "/api/eda/clean/deduplicate",
+        json_body={"keep": "first"},
+        cookies=cookies,
+    )
+    assert status == 200
+
+    # Check timeline
+    status, _, tl_body = _asgi_call("GET", "/api/datasets/timeline", cookies=cookies)
+    assert status == 200
+    tl = json.loads(tl_body)
+    assert tl["total_steps"] == 3
+    assert tl["cleaning_steps"] == 2
+    assert [s["action"] for s in tl["steps"]] == ["load", "impute", "deduplicate"]
+    assert tl["overall_health_delta"] >= 0
+
+    # Check diff between original (0) and current (-1)
+    status, _, diff_body = _asgi_call(
+        "GET",
+        "/api/datasets/diff",
+        query={"from": "0", "to": "-1"},
+        cookies=cookies,
+    )
+    assert status == 200
+    diff = json.loads(diff_body)
+    assert diff["from_index"] == 0
+    assert diff["to_index"] == 2
+    assert diff["delta"]["rows"] == -1
+    assert diff["delta"]["missing_cells"] == -1
+    assert diff["delta"]["duplicates"] == -1
+    assert diff["distribution"] is not None
+    assert diff["distribution"]["column"] == "score"
+
+    # Undo pops one step
+    status, _, undo_body = _asgi_call("POST", "/api/datasets/undo", cookies=cookies)
+    assert status == 200
+    assert json.loads(undo_body)["active"]["timeline_steps"] == 2
+
+    # Reset restores baseline timeline
+    status, _, reset_body = _asgi_call("POST", "/api/datasets/reset", cookies=cookies)
+    assert status == 200
+    assert json.loads(reset_body)["active"]["timeline_steps"] == 1
+
+    # Invalid snapshot index returns 400
+    status, _, _ = _asgi_call(
+        "GET",
+        "/api/datasets/diff",
+        query={"from": "0", "to": "99"},
+        cookies=cookies,
+    )
+    assert status == 400
