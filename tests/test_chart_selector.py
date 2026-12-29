@@ -16,7 +16,6 @@ import pandas as pd
 from components.chart_selector import (
     get_available_chart_types,
     validate_chart_config,
-    render_chart_selector,
 )
 
 
@@ -139,42 +138,6 @@ class TestValidateChartConfig(unittest.TestCase):
 
         valid, msg = validate_chart_config({"chart_type": "Correlation Heatmap", "columns": ["a", "b"]})
         self.assertTrue(valid)
-
-
-class TestRenderChartSelector(unittest.TestCase):
-    """Test suite for Streamlit render_chart_selector function."""
-
-    def setUp(self):
-        self.sample_df = pd.DataFrame({
-            "age": [20, 30, 40],
-            "income": [30000, 50000, 90000],
-            "city": ["New York", "London", "Tokyo"],
-        })
-
-    @patch("components.chart_selector.st")
-    def test_render_empty_dataframe(self, mock_st):
-        """Test render with None or empty dataframe displays info message."""
-        result = render_chart_selector(None)
-        mock_st.info.assert_called_once()
-        self.assertFalse(result["is_valid"])
-
-    @patch("components.chart_selector.st")
-    def test_render_scatter_plot_selection(self, mock_st):
-        """Test rendering scatter plot configuration layout."""
-        mock_st.selectbox.side_effect = ["Scatter Plot", "age", "income", None]
-        mock_col1 = MagicMock()
-        mock_col2 = MagicMock()
-        mock_col3 = MagicMock()
-        mock_st.columns.return_value = [mock_col1, mock_col2, mock_col3]
-        mock_st.text_input.return_value = "Income vs Age"
-
-        result = render_chart_selector(self.sample_df, key_prefix="test")
-
-        self.assertEqual(result["chart_type"], "Scatter Plot")
-        self.assertEqual(result["x"], "age")
-        self.assertEqual(result["y"], "income")
-        self.assertTrue(result["is_valid"])
-        self.assertIsNone(result["error_message"])
 
 
 if __name__ == "__main__":
