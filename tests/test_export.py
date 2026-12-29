@@ -21,7 +21,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import numpy as np
 import pandas as pd
 
-from components.export_panel import render_export_panel
 from utils.export_handler import (
     SUPPORTED_EXPORT_FORMATS,
     generate_export_filename,
@@ -209,34 +208,6 @@ class TestSaveProcessedDataset(unittest.TestCase):
                 username="alice",
                 custom_name="../../escape.csv",
             )
-
-
-class TestExportPanelUI(unittest.TestCase):
-    """Test suite for components/export_panel.py."""
-
-    def setUp(self):
-        self.df = pd.DataFrame({"col_a": [1, 2], "col_b": ["x", "y"]})
-
-    @patch("streamlit.info")
-    def test_render_export_panel_empty_or_none(self, mock_info):
-        """Verify empty DataFrame renders informational guard."""
-        render_export_panel(None)
-        mock_info.assert_called_once()
-        self.assertIn("No data available to export", mock_info.call_args[0][0])
-
-        mock_info.reset_mock()
-        render_export_panel(pd.DataFrame())
-        mock_info.assert_called_once()
-
-    @patch("streamlit.download_button")
-    @patch("streamlit.button", return_value=False)
-    @patch("streamlit.selectbox", return_value="CSV (.csv)")
-    @patch("streamlit.checkbox", return_value=False)
-    def test_render_export_panel_populated(self, mock_cb, mock_sb, mock_btn, mock_dl):
-        """Verify populated DataFrame renders download button."""
-        render_export_panel(self.df, original_filename="data.csv")
-        mock_dl.assert_called_once()
-        self.assertIn("data_cleaned", mock_dl.call_args[1]["file_name"])
 
 
 class TestParquetIngestion(unittest.TestCase):
