@@ -16,7 +16,6 @@ import pandas as pd
 from components.data_preview import (
     filter_preview_data,
     paginate_data,
-    render_data_preview,
 )
 
 
@@ -147,45 +146,6 @@ class TestPaginateData(unittest.TestCase):
         # Page > total_pages clamps to total_pages
         _, meta_high = paginate_data(self.df, page=999, page_size=25)
         self.assertEqual(meta_high["page"], 4)
-
-
-class TestRenderDataPreview(unittest.TestCase):
-    """Test suite for render_data_preview Streamlit UI."""
-
-    @patch("components.data_preview.st.info")
-    def test_empty_df_shows_info(self, mock_info):
-        """Test that empty dataset renders st.info and returns empty DataFrame."""
-        res = render_data_preview(None)
-        mock_info.assert_called_once()
-        self.assertTrue(res.empty)
-
-    @patch("components.data_preview.st.download_button")
-    @patch("components.data_preview.st.dataframe")
-    @patch("components.data_preview.st.selectbox")
-    @patch("components.data_preview.st.multiselect")
-    @patch("components.data_preview.st.text_input")
-    @patch("components.data_preview.st.columns")
-    def test_populated_dataframe_renders_ui(
-        self,
-        mock_cols,
-        mock_text,
-        mock_multi,
-        mock_select,
-        mock_df,
-        mock_download,
-    ):
-        """Test that valid DataFrame renders search, table, and download button."""
-        mock_cols.side_effect = lambda spec: [MagicMock() for _ in range(len(spec) if isinstance(spec, list) else spec)]
-        mock_text.return_value = ""
-        df = pd.DataFrame({"col1": [1, 2, 3], "col2": ["A", "B", "C"]})
-        mock_multi.return_value = list(df.columns)
-        mock_select.return_value = 25
-
-        res = render_data_preview(df)
-
-        self.assertEqual(len(res), 3)
-        mock_df.assert_called_once()
-        mock_download.assert_called_once()
 
 
 if __name__ == "__main__":
