@@ -34,6 +34,12 @@ from starlette.staticfiles import StaticFiles
 import uvicorn
 
 # Untouched backend modules
+from agent.model_route import (
+    classify_task,
+    generate_text,
+    get_available_providers,
+    get_route_table,
+)
 from agent.prompts import (
     build_analyst_prompt,
     build_error_correction_prompt,
@@ -355,79 +361,37 @@ def _fig_to_json_dict(fig: Any) -> Optional[Dict[str, Any]]:
         return None
 
 
-def _call_llm_text(prompt: str) -> tuple[Optional[str], Optional[str]]:
+def _call_llm_text(
+    prompt: str,
+    task: str = "heavy",
+    preferred_provider: Optional[str] = None,
+) -> tuple[Optional[str], Optional[str]]:
     """
-    Calls Gemini or OpenAI via standard HTTPS REST if API keys exist in .env.
+    Delegates LLM generation to the tiered model router (`agent/model_route.py`)
+    with automatic fallback across configured providers.
     Returns (response_text, error_message).
     """
-    gemini_key = (os.getenv("GEMINI_API_KEY") or "").strip()
-    openai_key = (os.getenv("OPENAI_API_KEY") or "").strip()
-
-    if gemini_key:
-        url = (
-            "https://generativelanguage.googleapis.com/v1beta/models/"
-            f"gemini-2.5-flash:generateContent?key={gemini_key}"
-        )
-        body = json.dumps({"contents": [{"parts": [{"text": prompt}]}]}).encode("utf-8")
-        req = urllib.request.Request(
-            url,
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            candidates = data.get("candidates", [])
-            if candidates:
-                parts = candidates[0].get("content", {}).get("parts", [])
-                text = "\n".join(p.get("text", "") for p in parts if p.get("text"))
-                if text.strip():
-                    return text, None
-            return None, "Gemini returned an empty response."
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="ignore")[:240]
-            return None, f"Gemini API error ({exc.code}): {detail}"
-        except Exception as exc:
-            return None, f"Gemini request failed: {exc}"
-
-    if openai_key:
-        url = "https://api.openai.com/v1/chat/completions"
-        body = json.dumps(
-            {
-                "model": "gpt-4o-mini",
-                "messages": [{"role": "user", "content": prompt}],
-                "temperature": 0.2,
-            }
-        ).encode("utf-8")
-        req = urllib.request.Request(
-            url,
-            data=body,
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {openai_key}",
-            },
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            choices = data.get("choices", [])
-            if choices:
-                content = choices[0].get("message", {}).get("content", "")
-                if content.strip():
-                    return content, None
-            return None, "OpenAI returned an empty response."
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="ignore")[:240]
-            return None, f"OpenAI API error ({exc.code}): {detail}"
-        except Exception as exc:
-            return None, f"OpenAI request failed: {exc}"
-
-    return (
-        None,
-        "No GEMINI_API_KEY or OPENAI_API_KEY configured in .env. Switch to Python sandbox mode to run code directly against df.",
+    res = generate_text(
+        prompt=prompt,
+        task=task,
+        preferred_provider=preferred_provider,
+        allow_fallback=True,
     )
+    if res.success and res.text:
+        return res.text, None
+    return None, res.error or "LLM request failed."
+
+
+def _invoke_llm_routed(
+    prompt: str,
+    task: str = "heavy",
+    preferred_provider: Optional[str] = None,
+) -> tuple[Optional[str], Optional[str]]:
+    """Calls `_call_llm_text` with task routing, staying compatible with 1-arg test mocks."""
+    try:
+        return _call_llm_text(prompt, task=task, preferred_provider=preferred_provider)
+    except TypeError:
+        return _call_llm_text(prompt)
 
 
 # ==============================================================================
@@ -1088,14 +1052,11 @@ async def agent_context_api(request: Request) -> Response:
     if df is None:
         return JSONResponse({"error": "No active dataset loaded."}, status_code=400)
 
-    has_gemini = bool((os.getenv("GEMINI_API_KEY") or "").strip())
-    has_openai = bool((os.getenv("OPENAI_API_KEY") or "").strip())
-    has_llm = has_gemini or has_openai
+    providers = get_available_providers()
+    has_llm = len(providers) > 0
 
-    if has_gemini:
-        llm_status = "LLM ready (GEMINI_API_KEY configured in .env)"
-    elif has_openai:
-        llm_status = "LLM ready (OPENAI_API_KEY configured in .env)"
+    if has_llm:
+        llm_status = f"LLM router ready ({', '.join(providers)} configured)"
     else:
         llm_status = "No LLM API key active; Python sandbox mode runs offline."
 
@@ -1141,7 +1102,19 @@ async def agent_context_api(request: Request) -> Response:
         "context": format_dataset_context(df),
         "has_llm": has_llm,
         "llm_status": llm_status,
+        "providers": providers,
+        "routes": get_route_table(only_configured=False),
         "starters": starters,
+    }
+    return _with_ws_cookie(JSONResponse(payload), ws_id, is_new)
+
+
+async def agent_models_api(request: Request) -> Response:
+    """Returns configured LLM providers and tiered routing/fallback tables."""
+    ws_id, _, is_new = _get_workspace(request)
+    payload = {
+        "providers": get_available_providers(),
+        "routes": get_route_table(only_configured=False),
     }
     return _with_ws_cookie(JSONResponse(payload), ws_id, is_new)
 
@@ -1177,8 +1150,16 @@ async def agent_run_api(request: Request) -> Response:
     if not user_query:
         return JSONResponse({"error": "Please enter a question."}, status_code=400)
 
+    requested_task = body.get("task")
+    preferred_provider = body.get("provider")
+    routed_task = str(requested_task) if requested_task else classify_task(user_query)
+
     prompt = build_analyst_prompt(user_query=user_query, df=df, conversation_history=history)
-    raw_text, llm_err = _call_llm_text(prompt)
+    raw_text, llm_err = _invoke_llm_routed(
+        prompt,
+        task=routed_task,
+        preferred_provider=preferred_provider,
+    )
     if llm_err or not raw_text:
         return JSONResponse({"error": llm_err or "LLM call failed."}, status_code=400)
 
@@ -1211,7 +1192,11 @@ async def agent_run_api(request: Request) -> Response:
             error_traceback=res.traceback or res.error or "Unknown error",
             df=df,
         )
-        repaired_text, repair_err = _call_llm_text(repair_prompt)
+        repaired_text, repair_err = _invoke_llm_routed(
+            repair_prompt,
+            task="code_repair",
+            preferred_provider=preferred_provider,
+        )
         if repair_err or not repaired_text:
             break
         repaired_parsed = parse_agent_response(repaired_text)
@@ -1490,6 +1475,7 @@ routes = [
     Route("/api/viz/build", viz_build_api, methods=["POST"]),
     Route("/api/viz/export_html", viz_export_html_api, methods=["POST"]),
     Route("/api/agent/context", agent_context_api, methods=["GET"]),
+    Route("/api/agent/models", agent_models_api, methods=["GET"]),
     Route("/api/agent/run", agent_run_api, methods=["POST"]),
     Route("/api/rag/documents", rag_documents_api, methods=["GET"]),
     Mount("/static", app=StaticFiles(directory=str(STATIC_DIR)), name="static"),
