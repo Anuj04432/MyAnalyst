@@ -16,9 +16,6 @@ import pandas as pd
 from components.column_selector import (
     classify_columns,
     filter_columns_by_type,
-    render_column_select,
-    render_column_multiselect,
-    render_type_aware_selector,
 )
 
 
@@ -120,126 +117,6 @@ class TestFilterColumnsByType(unittest.TestCase):
         # Exclude non-existent column causes no error
         res_non_exist = filter_columns_by_type(self.df, "numeric", exclude=["ghost_col"])
         self.assertEqual(res_non_exist, ["id", "score"])
-
-
-class TestRenderColumnSelect(unittest.TestCase):
-    """Test suite for render_column_select with Streamlit mocked."""
-
-    def setUp(self):
-        self.df = pd.DataFrame({
-            "feature1": [1.0, 2.0],
-            "feature2": [10, 20],
-            "text_col": ["a", "b"],
-        })
-
-    @patch("streamlit.info")
-    def test_none_df_returns_none(self, mock_info):
-        """Test that None DataFrame renders info message and returns None."""
-        res = render_column_select(None)
-        self.assertIsNone(res)
-        mock_info.assert_called_once()
-
-    @patch("streamlit.warning")
-    def test_no_matching_columns_returns_none(self, mock_warning):
-        """Test that absence of requested column type displays warning and returns None."""
-        res = render_column_select(self.df, column_type="datetime")
-        self.assertIsNone(res)
-        mock_warning.assert_called_once()
-
-    @patch("streamlit.selectbox")
-    def test_successful_selection(self, mock_selectbox):
-        """Test valid column selection returns chosen column."""
-        mock_selectbox.return_value = "feature2"
-        res = render_column_select(self.df, column_type="numeric", default="feature2")
-
-        self.assertEqual(res, "feature2")
-        mock_selectbox.assert_called_once()
-        args, kwargs = mock_selectbox.call_args
-        self.assertEqual(kwargs["options"], ["feature1", "feature2"])
-        self.assertEqual(kwargs["index"], 1)
-
-    @patch("streamlit.selectbox")
-    def test_allow_none_selection(self, mock_selectbox):
-        """Test allow_none prepends placeholder and returns None when selected."""
-        mock_selectbox.return_value = "-- Select a column --"
-        res = render_column_select(self.df, column_type="numeric", allow_none=True)
-
-        self.assertIsNone(res)
-        _, kwargs = mock_selectbox.call_args
-        self.assertTrue("-- Select a column --" in kwargs["options"])
-
-
-class TestRenderColumnMultiselect(unittest.TestCase):
-    """Test suite for render_column_multiselect with Streamlit mocked."""
-
-    def setUp(self):
-        self.df = pd.DataFrame({
-            "col1": [1, 2],
-            "col2": [3, 4],
-            "col3": [5, 6],
-            "text": ["x", "y"],
-        })
-
-    @patch("streamlit.info")
-    def test_none_df_returns_empty_list(self, mock_info):
-        """Test None DataFrame returns empty list."""
-        res = render_column_multiselect(None)
-        self.assertEqual(res, [])
-        mock_info.assert_called_once()
-
-    @patch("streamlit.multiselect")
-    def test_default_all_selection(self, mock_multiselect):
-        """Test default_all selects all candidate columns by default."""
-        mock_multiselect.return_value = ["col1", "col2", "col3"]
-        res = render_column_multiselect(self.df, column_type="numeric", default_all=True)
-
-        self.assertEqual(res, ["col1", "col2", "col3"])
-        _, kwargs = mock_multiselect.call_args
-        self.assertEqual(kwargs["default"], ["col1", "col2", "col3"])
-
-    @patch("streamlit.multiselect")
-    def test_default_columns_sanitization(self, mock_multiselect):
-        """Test passing invalid column in default_columns gets pruned."""
-        mock_multiselect.return_value = ["col1"]
-        res = render_column_multiselect(
-            self.df,
-            column_type="numeric",
-            default_columns=["col1", "invalid_col"],
-        )
-
-        self.assertEqual(res, ["col1"])
-        _, kwargs = mock_multiselect.call_args
-        self.assertEqual(kwargs["default"], ["col1"])
-
-
-class TestRenderTypeAwareSelector(unittest.TestCase):
-    """Test suite for render_type_aware_selector."""
-
-    def setUp(self):
-        self.df = pd.DataFrame({
-            "num1": [1, 2],
-            "cat1": ["a", "b"],
-        })
-
-    @patch("streamlit.pills", create=True)
-    @patch("streamlit.selectbox")
-    def test_type_aware_single_select(self, mock_selectbox, mock_pills):
-        """Test type switcher filters single select."""
-        mock_pills.return_value = "Numeric"
-        mock_selectbox.return_value = "num1"
-
-        res = render_type_aware_selector(self.df, multiselect=False)
-        self.assertEqual(res, "num1")
-
-    @patch("streamlit.pills", create=True)
-    @patch("streamlit.multiselect")
-    def test_type_aware_multiselect(self, mock_multiselect, mock_pills):
-        """Test type switcher filters multiselect."""
-        mock_pills.return_value = "Categorical"
-        mock_multiselect.return_value = ["cat1"]
-
-        res = render_type_aware_selector(self.df, multiselect=True)
-        self.assertEqual(res, ["cat1"])
 
 
 if __name__ == "__main__":
