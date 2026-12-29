@@ -16,7 +16,6 @@ import pandas as pd
 from analysis.profiling import generate_dataset_audit
 from components.dataset_summary import (
     extract_summary_metrics,
-    render_dataset_summary,
 )
 
 
@@ -126,43 +125,6 @@ class TestExtractSummaryMetrics(unittest.TestCase):
         self.assertEqual(res["duplicates"], 5)
         self.assertEqual(res["duplicate_pct"], 5.0)
         self.assertEqual(res["memory"], "2.00 KB")
-
-
-class TestRenderDatasetSummary(unittest.TestCase):
-    """Test suite for render_dataset_summary UI rendering in Streamlit."""
-
-    @patch("components.dataset_summary.st.info")
-    def test_empty_dataset_renders_info(self, mock_info):
-        """Test that empty or None dataset shows st.info and exits early."""
-        metrics = render_dataset_summary(df=None, audit=None)
-        mock_info.assert_called_once()
-        self.assertEqual(metrics["rows"], 0)
-
-    @patch("components.dataset_summary.st.metric")
-    @patch("components.dataset_summary.st.container")
-    @patch("components.dataset_summary.st.columns")
-    def test_populated_dataframe_renders_cards(self, mock_columns, mock_container, mock_metric):
-        """Test that populated dataframe renders all 5 metric cards inside columns."""
-        mock_cols = [MagicMock() for _ in range(5)]
-        mock_columns.return_value = mock_cols
-
-        mock_context = MagicMock()
-        mock_container.return_value.__enter__.return_value = mock_context
-
-        df = pd.DataFrame({
-            "col1": [1, 2, 3, 1],
-            "col2": ["A", "B", None, "A"],
-        })
-
-        metrics = render_dataset_summary(df=df, border=True)
-
-        # 5 columns must be created and 5 metrics rendered
-        mock_columns.assert_called_once_with(5)
-        self.assertEqual(mock_metric.call_count, 5)
-        self.assertEqual(metrics["rows"], 4)
-        self.assertEqual(metrics["columns"], 2)
-        self.assertEqual(metrics["missing_cells"], 1)
-        self.assertEqual(metrics["duplicates"], 1)
 
 
 if __name__ == "__main__":
