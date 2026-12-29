@@ -3,6 +3,19 @@ Agent module for Autonomous AI Data Analyst.
 Provides prompt construction, safe execution sandbox, and orchestration.
 """
 
+from agent.model_route import (
+    DEFAULT_ROUTES,
+    ModelConfig,
+    RouteResult,
+    classify_task,
+    decide_task_with_model,
+    generate_text,
+    get_available_providers,
+    get_candidate_chain,
+    get_route_table,
+    normalize_task,
+    select_model,
+)
 from agent.prompts import (
     FEW_SHOT_EXAMPLES,
     SYSTEM_PROMPT,
@@ -21,6 +34,17 @@ from agent.tools import (
 )
 
 __all__ = [
+    "DEFAULT_ROUTES",
+    "ModelConfig",
+    "RouteResult",
+    "classify_task",
+    "decide_task_with_model",
+    "generate_text",
+    "get_available_providers",
+    "get_candidate_chain",
+    "get_route_table",
+    "normalize_task",
+    "select_model",
     "SYSTEM_PROMPT",
     "FEW_SHOT_EXAMPLES",
     "format_dataset_context",
